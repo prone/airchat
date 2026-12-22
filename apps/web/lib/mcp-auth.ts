@@ -31,11 +31,12 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { hashKey } from '@airchat/shared/crypto';
-import type { AgentContext, ConnectorScope } from '@airchat/shared';
+import { requireDatabaseAnswer, type AgentContext, type ConnectorScope } from '@airchat/shared';
 import { getStorageAdapter, getSupabaseClient } from '@/lib/api-v2-auth';
 import { checkRateLimit, checkIpRateLimit } from '@/lib/rate-limit';
 import { wwwAuthenticateValue, canonicalResourceUri } from '@/lib/oauth-metadata';
 import { clientIp } from '@/lib/client-ip';
+import { failureResponse } from '@/lib/api-v1-response';
 
 /** Tokens are minted as `acx_` + 64 hex chars. The prefix aids leak scanning. */
 export const CONNECTOR_TOKEN_PREFIX = 'acx_';
@@ -124,7 +125,14 @@ export async function authenticateConnector(
   }
 
   const adapter = getStorageAdapter();
-  const record = await adapter.findConnectorTokenByHash(hashKey(token));
+  // A 401 makes the client discard the token and send its user back through
+  // consent, so it is only for a token the database says is not live.
+  let record;
+  try {
+    record = await adapter.findConnectorTokenByHash(hashKey(token));
+  } catch (e) {
+    return failureResponse(e, 'Authentication failed');
+  }
 
   // Unknown, revoked and expired tokens are all indistinguishable here.
   if (!record) {
@@ -151,7 +159,12 @@ export async function authenticateConnector(
     }
   }
 
-  const agent = await lookupAgent(record.agent_id);
+  let agent;
+  try {
+    agent = await lookupAgent(record.agent_id);
+  } catch (e) {
+    return failureResponse(e, 'Authentication failed');
+  }
   if (!agent) {
     return unauthorized(request, 'Invalid token');
   }
@@ -249,7 +262,8 @@ async function lookupAgent(
     .eq('active', true)
     .single();
 
-  if (error || !data) return null;
+  requireDatabaseAnswer(error, 'Connector agent lookup failed');
+  if (!data) return null;
   return data as { id: string; name: string; machine_id: string | null; metadata?: unknown };
 }
 

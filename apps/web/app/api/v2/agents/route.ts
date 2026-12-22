@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { createSupabaseAdmin } from '@/lib/supabase-server';
 import { effectiveRatePerMtok } from '@airchat/shared';
 import type { AgentCard, ModelPrice } from '@airchat/shared';
@@ -197,7 +197,7 @@ export async function GET(request: NextRequest) {
     }
 
     return jsonResponse({ agents });
-  } catch {
-    return errorResponse('Failed to fetch agents', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to fetch agents');
   }
 }

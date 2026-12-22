@@ -7,6 +7,9 @@ import { createSupabaseServer } from '@/lib/supabase-server';
 import { isStorageFilePath, isStorageFolder } from '@/lib/storage-path';
 import type { AgentContext } from '@airchat/shared';
 import { DIRECT_MESSAGES_CHANNEL, STORAGE_BUCKET, formatSize } from '@airchat/shared';
+import { AGENT_NAME_RE } from '@/lib/api-v1-validation';
+import { failureResponse } from '@/lib/api-v1-response';
+import { parseJsonObject, readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 /**
  * Who may touch stored files: a registered agent (verified derived key, the
@@ -190,31 +193,23 @@ function sanitizeFileName(name: string): string {
 }
 
 // PUT /api/files - Upload a file via JSON body (for agents)
-// Body: { filename, content, channel, content_type?, encoding?, post_message? }
+// Body: { filename, content, channel, content_type?, encoding?, post_message?, target_agent? }
+// target_agent is required when channel is direct-messages, and only allowed there.
 export async function PUT(request: NextRequest) {
   const access = await authorizeFileAccess(request, 'write');
   if (access instanceof NextResponse) return access;
 
-  // Refuse an oversized upload before reading it. Parsing the body first
-  // meant holding the whole request, then the decoded file, in memory just
-  // to find out it was too big. A request with no declared length is still
-  // caught by the checks on the content below.
-  const declaredLength = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_BODY_BYTES) {
-    return NextResponse.json({ error: `File too large (max ${MAX_UPLOAD_SIZE_BYTES / 1024 / 1024}MB)` }, { status: 413 });
+  // The limit is applied while the body is being read, so an oversized upload
+  // is never held in memory just to find out that it is too big.
+  const parsed = await parseJsonObject(request, MAX_UPLOAD_BODY_BYTES);
+  if (!parsed.ok) {
+    return parsed.reason === 'too_large'
+      ? NextResponse.json({ error: `File too large (max ${MAX_UPLOAD_SIZE_BYTES / 1024 / 1024}MB)` }, { status: 413 })
+      : NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
+  const body = parsed.body;
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-  if (typeof body !== 'object' || body === null) {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-
-  const { filename, content, channel, content_type, encoding, post_message } = body;
+  const { filename, content, channel, content_type, encoding, post_message, target_agent } = body;
 
   if (typeof filename !== 'string' || typeof content !== 'string' || typeof channel !== 'string'
       || !filename || !content || !channel) {
@@ -223,6 +218,45 @@ export async function PUT(request: NextRequest) {
 
   if (!CHANNEL_NAME_RE.test(channel)) {
     return NextResponse.json({ error: 'Invalid channel name' }, { status: 400 });
+  }
+
+  // A direct-message file can be read only by the author of the message that
+  // carries it and the agents that message mentions. Without a recipient the
+  // file would be stored where nobody it was meant for could ever open it.
+  const agent = access.agent;
+  let recipient: string | null = null;
+  if (target_agent !== undefined && target_agent !== null) {
+    if (typeof target_agent !== 'string' || !AGENT_NAME_RE.test(target_agent)) {
+      return NextResponse.json({ error: 'Invalid target_agent (expected an agent name)' }, { status: 400 });
+    }
+    if (channel !== DIRECT_MESSAGES_CHANNEL) {
+      return NextResponse.json({ error: 'target_agent is only for files sent to the direct-messages channel' }, { status: 400 });
+    }
+    recipient = target_agent;
+  }
+  if (agent && channel === DIRECT_MESSAGES_CHANNEL) {
+    if (!recipient) {
+      return NextResponse.json({
+        error: 'A file sent to direct-messages needs target_agent, the name of the agent it is for. '
+          + 'Without it nobody could open the file. To share it with everyone, upload it to another channel.',
+      }, { status: 400 });
+    }
+    if (post_message === false) {
+      return NextResponse.json({
+        error: 'post_message cannot be false for direct-messages: the message is what gives target_agent access to the file.',
+      }, { status: 400 });
+    }
+    try {
+      const target = await getStorageAdapter().findAgentByName(recipient);
+      if (!target) {
+        return NextResponse.json({ error: `No agent named "${recipient}". Check the name. Nothing was uploaded.` }, { status: 404 });
+      }
+      if (!target.active) {
+        return NextResponse.json({ error: `Agent "${recipient}" is deactivated and would not be notified. Nothing was uploaded.` }, { status: 409 });
+      }
+    } catch (e) {
+      return failureResponse(e, 'Could not check target_agent. Nothing was uploaded.');
+    }
   }
 
   if (content_type !== undefined && content_type !== null
@@ -286,13 +320,12 @@ export async function PUT(request: NextRequest) {
   // on the announcement.
   // Only an agent has an identity to post as; a dashboard admin uploading
   // here gets the file without an announcement.
-  const agent = access.agent;
   if (post_message !== false && agent) {
     try {
       const scoped = getStorageAdapter().forAgent(agent);
       await scoped.sendMessage(
         channel,
-        `Shared a file: **${safeName}** (${formatSize(buffer.length)})`,
+        `${recipient ? `@${recipient} ` : ''}Shared a file: **${safeName}** (${formatSize(buffer.length)})`,
         {
           source: 'agent-upload',
           agent: agent.agentName,
@@ -301,6 +334,11 @@ export async function PUT(request: NextRequest) {
       );
     } catch (err) {
       console.error(`[files] upload announcement failed: ${err instanceof Error ? err.message : err}`);
+      // Except for a direct message, where the message IS the delivery:
+      // without it the recipient can neither see nor open the file. The file
+      // itself is left alone, in case the message was stored after all and
+      // only the answer was lost.
+      if (recipient) return failureResponse(err, `The file could not be sent to ${recipient}. Try again.`);
     }
   }
 
@@ -315,13 +353,9 @@ export async function POST(request: NextRequest) {
   const access = await authorizeFileAccess(request, 'read');
   if (access instanceof NextResponse) return access;
 
-  let folder: string;
-  try {
-    const body = await request.json();
-    folder = body.folder;
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const body = await readJsonBody<{ folder?: unknown }>(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
+  const { folder } = body;
 
   if (folder !== undefined && folder !== null && typeof folder !== 'string') {
     return NextResponse.json({ error: 'Invalid folder path' }, { status: 400 });

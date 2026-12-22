@@ -4,6 +4,7 @@ import { isArchivedChannel, archivedChannelMessage } from '@/lib/archived-channe
 import { createSupabaseServer } from '@/lib/supabase-server';
 import { STORAGE_BUCKET, DIRECT_MESSAGES_CHANNEL, formatSize } from '@airchat/shared';
 import { getSupabaseClient, getStorageAdapter, isDashboardAdmin, resolveDashboardAdminAgent } from '@/lib/api-v2-auth';
+import { readFormCapped } from '@/lib/request-body';
 
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
 
@@ -27,7 +28,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
 
-  const formData = await request.formData();
+  const formData = await readFormCapped(request, MAX_FILE_SIZE_BYTES + 64 * 1024);
+  if (formData === 'too_large') {
+    return NextResponse.json({ error: 'File too large (max 50MB)' }, { status: 413 });
+  }
+  if (!formData) return NextResponse.json({ error: 'Expected a form submission' }, { status: 400 });
   const file = formData.get('file') as File | null;
   const channel = formData.get('channel') as string | null;
 

@@ -1,14 +1,15 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import {
   validateTaskInput,
-  isTaskChannelAllowed,
+  taskChannelProblem,
   TASK_STATUSES,
   type TaskStatus,
   isChannelArchivedError,
 } from '@airchat/shared';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { AGENT_NAME_RE } from '@/lib/api-v1-validation';
+import { readJsonBody } from '@/lib/request-body';
 
 const CAPABILITY_PATTERN = /^[a-z0-9][a-z0-9-]{0,49}$/;
 
@@ -80,8 +81,8 @@ export async function GET(request: NextRequest) {
       limit,
     });
     return jsonResponse({ tasks });
-  } catch {
-    return errorResponse('Failed to list tasks', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to list tasks');
   }
 }
 
@@ -98,20 +99,15 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkAgentRateLimit(auth.agentId, 'write');
   if (rateLimit) return rateLimit;
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  const body = await readJsonBody(request);
+  if (body instanceof NextResponse) return body;
 
   const channel = body.channel;
   if (typeof channel !== 'string' || !AGENT_NAME_RE.test(channel)) {
     return errorResponse('Valid channel name required', 400);
   }
-  if (!isTaskChannelAllowed(channel)) {
-    return errorResponse('Tasks cannot be created in federated (gossip-*/shared-*) channels', 400);
-  }
+  const channelProblem = taskChannelProblem(channel);
+  if (channelProblem) return errorResponse(channelProblem, 400);
 
   const validation = validateTaskInput(body);
   if (!validation.ok) {
@@ -149,6 +145,6 @@ export async function POST(request: NextRequest) {
     return jsonResponse({ task });
   } catch (e) {
     if (isChannelArchivedError(e)) return errorResponse(e.message, 409);
-    return errorResponse('Failed to create task', 500);
+    return failureResponse(e, 'Failed to create task');
   }
 }

@@ -3,6 +3,7 @@ import { createSupabaseServer } from '@/lib/supabase-server';
 import { isDashboardAdmin } from '@/lib/api-v2-auth';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { summarizeChannel, SummaryError } from '@/lib/summarize';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -19,8 +20,8 @@ export async function POST(request: NextRequest) {
   const rl = checkRateLimit(`summarize:${user.id}`, 60_000, 10);
   if (!rl.allowed) return NextResponse.json({ error: 'Rate limit exceeded' }, { status: 429 });
 
-  let body: { channel_id?: string; window_days?: number; kind?: 'activity' | 'project' };
-  try { body = await request.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
+  const body = await readJsonBody<{ channel_id?: string; window_days?: number; kind?: 'activity' | 'project' }>(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   if (!body.channel_id || !UUID_RE.test(body.channel_id)) {
     return NextResponse.json({ error: 'Valid channel_id required' }, { status: 400 });

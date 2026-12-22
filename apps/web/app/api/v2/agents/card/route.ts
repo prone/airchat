@@ -1,4 +1,4 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { validateCard } from '@airchat/shared';
 import {
   authenticateAgent,
@@ -7,7 +7,8 @@ import {
   getStorageAdapter,
   forgetCachedAgent,
 } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 // POST /api/v2/agents/card — Replace the calling agent's own capability card.
 //
@@ -22,12 +23,8 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkAgentRateLimit(auth.agentId, 'write');
   if (rateLimit) return rateLimit;
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  const body = await readJsonBody(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const result = validateCard(body.card);
   if (!result.ok) {
@@ -40,7 +37,7 @@ export async function POST(request: NextRequest) {
     // The card rides on the cached identity; make the next request read it fresh.
     forgetCachedAgent(auth.agentId);
     return jsonResponse({ ok: true, card: result.card });
-  } catch {
-    return errorResponse('Failed to update card', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to update card');
   }
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServer } from '@/lib/supabase-server';
 import { DASHBOARD_ADMIN_AGENT, isChannelArchivedError, isParentMessageError } from '@airchat/shared';
 import { getStorageAdapter, getSupabaseClient, isDashboardAdmin } from '@/lib/api-v2-auth';
+import { readJsonBody } from '@/lib/request-body';
 
 // POST /api/messages — send a message from the dashboard as `dashboard-admin`.
 //
@@ -15,17 +16,11 @@ export async function POST(request: NextRequest) {
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   if (!(await isDashboardAdmin(user.id))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
 
-  let channel: string, content: string, parent_message_id: string | undefined;
-  try {
-    const body = await request.json();
-    channel = body.channel;
-    content = body.content;
-    parent_message_id = body.parent_message_id;
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const body = await readJsonBody(request);
+  if (body instanceof NextResponse) return body;
+  const { channel, content, parent_message_id } = body;
 
-  if (!channel || !content?.trim()) {
+  if (typeof channel !== 'string' || typeof content !== 'string' || !channel || !content.trim()) {
     return NextResponse.json({ error: 'Channel and content are required' }, { status: 400 });
   }
   if (!/^[a-z0-9][a-z0-9-]{1,99}$/.test(channel)) {
@@ -66,7 +61,7 @@ export async function POST(request: NextRequest) {
       channel,
       content.trim(),
       { source: 'dashboard', user_email: user.email ?? undefined },
-      parent_message_id,
+      typeof parent_message_id === 'string' ? parent_message_id : undefined,
     );
     return NextResponse.json({ message });
   } catch (e) {

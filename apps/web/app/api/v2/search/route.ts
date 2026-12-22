@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { CHANNEL_NAME_RE } from '@/lib/api-v1-validation';
+import { isChannelNotFoundError } from '@airchat/shared';
 
 const MAX_QUERY_LENGTH = 500;
 
@@ -31,7 +32,8 @@ export async function GET(request: NextRequest) {
     const scoped = adapter.forAgent(auth);
     const results = await scoped.searchMessages(query, channel);
     return jsonResponse({ query, results });
-  } catch {
-    return errorResponse('Search failed', 500);
+  } catch (e) {
+    if (isChannelNotFoundError(e)) return errorResponse(e.message, 404);
+    return failureResponse(e, 'Search failed');
   }
 }

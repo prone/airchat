@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { createSupabaseServer } from '@/lib/supabase-server';
 import { getSupabaseClient, isDashboardAdmin, resolveDashboardAdminAgent } from '@/lib/api-v2-auth';
 import { extractWikiLinks, isPlainTitle, PLAIN_TITLE_ERROR } from '@airchat/shared';
+import { readJsonBody, MAX_NOTE_BODY_BYTES } from '@/lib/request-body';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,199}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -62,19 +63,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
 
-  let body: {
+  const body = await readJsonBody<{
     channel_id?: string | null;
     slug: string;
     title: string;
     body_md: string;
     expected_revision?: number;
     create?: boolean;
-  };
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  }>(request, MAX_NOTE_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const { channel_id, slug, title, body_md, expected_revision, create } = body;
 

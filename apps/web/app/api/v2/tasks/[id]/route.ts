@@ -1,15 +1,18 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import {
   checkTransition,
   checkClaimEligibility,
+  taskDoneAnnouncement,
+  isDatabaseUnavailableError,
   MAX_CONCURRENT_CLAIMS,
   TASK_ACTIONS,
   type TaskAction,
 } from '@airchat/shared';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { UUID_RE } from '@/lib/api-v1-validation';
 import { insertUsageEvent, parseUsagePayload, type UsagePayload } from '@/lib/usage';
+import { readJsonBody } from '@/lib/request-body';
 
 // GET /api/v2/tasks/:id — read one task.
 export async function GET(
@@ -25,9 +28,13 @@ export async function GET(
   const { id } = await params;
   if (!UUID_RE.test(id)) return errorResponse('Invalid task id', 400);
 
-  const task = await getStorageAdapter().forAgent(auth).getTask(id);
-  if (!task) return errorResponse('Task not found', 404);
-  return jsonResponse({ task });
+  try {
+    const task = await getStorageAdapter().forAgent(auth).getTask(id);
+    if (!task) return errorResponse('Task not found', 404);
+    return jsonResponse({ task });
+  } catch (e) {
+    return failureResponse(e, 'Failed to read task');
+  }
 }
 
 // POST /api/v2/tasks/:id — perform a transition.
@@ -53,12 +60,8 @@ export async function POST(
   const { id } = await params;
   if (!UUID_RE.test(id)) return errorResponse('Invalid task id', 400);
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  const body = await readJsonBody(request);
+  if (body instanceof NextResponse) return body;
 
   const action = body.action;
   if (typeof action !== 'string' || !TASK_ACTIONS.includes(action as TaskAction)) {
@@ -132,7 +135,7 @@ export async function POST(
           if (ch) {
             const posted = await scoped.sendMessage(
               ch.name,
-              `[task ${task.id.slice(0, 8)} done] ${task.title}\n${result}`,
+              taskDoneAnnouncement(task, result),
               { task_id: task.id, task_event: 'completed' },
             );
             const resultMessageId = (posted as { id?: string })?.id;
@@ -153,6 +156,9 @@ export async function POST(
       }
     }
   } catch (e) {
+    // The worker still holds the task and its result: it must try again, not
+    // conclude that somebody else has the task.
+    if (isDatabaseUnavailableError(e)) return failureResponse(e, 'Task transition failed');
     const message = e instanceof Error ? e.message : 'Task transition failed';
     // Adapter guard failures surface as 409s (state changed underfoot).
     return errorResponse(message, 409);
