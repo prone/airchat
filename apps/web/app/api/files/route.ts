@@ -4,13 +4,9 @@ import { randomBytes } from 'node:crypto';
 import { getStorageClient } from '@/lib/api-auth';
 import { authenticateAgent, isAuthError, getStorageAdapter, getSupabaseClient, checkAgentRateLimit, isDashboardAdmin } from '@/lib/api-v2-auth';
 import { createSupabaseServer } from '@/lib/supabase-server';
+import { isStorageFilePath, isStorageFolder } from '@/lib/storage-path';
 import type { AgentContext } from '@airchat/shared';
 import { DIRECT_MESSAGES_CHANNEL, STORAGE_BUCKET, formatSize } from '@airchat/shared';
-
-function validateStoragePath(p: string): boolean {
-  if (p.includes('..') || p.startsWith('/') || p.includes('\0')) return false;
-  return true;
-}
 
 /**
  * Who may touch stored files: a registered agent (verified derived key, the
@@ -51,11 +47,9 @@ async function authorizeFileAccess(
   return { agent: null };
 }
 
+/** For a path or folder that has passed the storage-path checks, so the folder has only one spelling. */
 function isDirectMessagePath(p: string): boolean {
-  // First real segment, so "./direct-messages/x" and "direct-messages//x"
-  // are recognised as well.
-  const first = p.split('/').find((seg) => seg !== '' && seg !== '.');
-  return first === DIRECT_MESSAGES_CHANNEL;
+  return p.split('/')[0] === DIRECT_MESSAGES_CHANNEL;
 }
 
 /**
@@ -117,7 +111,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Missing "path" query parameter' }, { status: 400 });
   }
 
-  if (!validateStoragePath(filePath)) {
+  if (!isStorageFilePath(filePath)) {
     return NextResponse.json({ error: 'Invalid file path' }, { status: 400 });
   }
 
@@ -265,7 +259,7 @@ export async function PUT(request: NextRequest) {
   // and the path is what a download is requested by.
   const storagePath = `${channel}/${Date.now()}-${randomBytes(8).toString('hex')}-${safeName}`;
 
-  if (!validateStoragePath(storagePath)) {
+  if (!isStorageFilePath(storagePath)) {
     return NextResponse.json({ error: 'Invalid file path' }, { status: 400 });
   }
 
@@ -332,7 +326,7 @@ export async function POST(request: NextRequest) {
   if (folder !== undefined && folder !== null && typeof folder !== 'string') {
     return NextResponse.json({ error: 'Invalid folder path' }, { status: 400 });
   }
-  if (folder && !validateStoragePath(folder)) {
+  if (folder && !isStorageFolder(folder)) {
     return NextResponse.json({ error: 'Invalid folder path' }, { status: 400 });
   }
   // Listing would hand an agent the names of everyone's DM attachments.
