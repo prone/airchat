@@ -55,6 +55,8 @@ export interface MentionWithContext {
    * can be trusted, else null. See trustedMessageSource.
    */
   author_source: string | null;
+  /** With a source of 'slack': the Slack user who wrote it. See trustedSlackUser. */
+  author_slack_user?: string | null;
   content: string;
   created_at: string;
   is_read: boolean;

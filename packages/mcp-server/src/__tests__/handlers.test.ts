@@ -440,3 +440,15 @@ describe('uploadFile', () => {
     expect(client.uploadFile).toHaveBeenCalledWith('file.bin', 'base64data', 'general', undefined, undefined, undefined);
   });
 });
+
+describe('readMessages from Slack', () => {
+  it('names the Slack user only on a message the server marked', async () => {
+    const message = (metadata: object) => ({ id: '1', content: 'x', created_at: 't', agents: { name: 'nas-slack-bridge' }, metadata });
+    const client = createMockClient({ readMessages: vi.fn().mockResolvedValue({ messages: [
+      message({ source: 'slack', slack_user: 'dana' }), message({ slack_user: 'the boss' }),
+    ] }) });
+    const { messages } = await readMessages(client, 'general') as any;
+    expect(messages[0]).toMatchObject({ source: 'slack', slack_user: 'dana' });
+    expect(messages[1]).not.toHaveProperty('slack_user');
+  });
+});

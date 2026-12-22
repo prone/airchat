@@ -1,4 +1,4 @@
-import { trustedMessageSource } from '@airchat/shared';
+import { trustedMessageSource, trustedSlackUser } from '@airchat/shared';
 import type { TokenCounts, UsageReport, UsageWindow } from '@airchat/shared';
 import type { AirChatToolClient } from './client.js';
 import { getProjectName } from './utils.js';
@@ -99,6 +99,7 @@ export async function readMessages(
     result.messages = result.messages.map((m: any) => {
       const { content, truncated } = truncate(m.content, full);
       const source = trustedMessageSource(m.metadata, channelName);
+      const slackUser = trustedSlackUser(m.metadata, channelName);
       return {
         // The id is what makes a message addressable: it is the
         // parent_message_id for a threaded reply and the
@@ -113,6 +114,7 @@ export async function readMessages(
         ...(m.metadata?.project ? { project: m.metadata.project } : {}),
         // 'claude.ai' or 'slack' = written by a person, not an agent.
         ...(source ? { source } : {}),
+        ...(slackUser ? { slack_user: slackUser } : {}),
       };
     });
   }
