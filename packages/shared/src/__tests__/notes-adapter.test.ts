@@ -72,7 +72,7 @@ function makeClient(tables: Tables): SupabaseClient {
       delete: () => { mode = 'delete'; return chain; },
       single: async () => {
         const data = run()[0] ?? null;
-        return { data, error: data ? null : { message: 'no rows' } };
+        return { data, error: data ? null : { code: 'PGRST116', message: 'no rows' } };
       },
       maybeSingle: async () => ({ data: run()[0] ?? null, error: null }),
       then: (resolve: (v: { data: Row[]; error: null }) => unknown) =>

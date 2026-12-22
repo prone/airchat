@@ -43,6 +43,7 @@ import { authenticateConnector, isConnectorAuthError } from '@/lib/mcp-auth';
 import { InProcessToolClient } from '@/lib/mcp-inprocess-client';
 import { sanitizeForLog } from '@/lib/sanitize';
 import { withMcpCors } from '@/lib/mcp-cors';
+import { readTextCapped, MAX_NOTE_BODY_BYTES } from '@/lib/request-body';
 
 /**
  * CORS preflight.
@@ -63,6 +64,17 @@ export async function handleMcpPost(request: NextRequest) {
   // needs the CORS headers too — an error a browser cannot read is an error it
   // cannot act on.
   if (isConnectorAuthError(auth)) return withMcpCors(auth);
+
+  // The transport reads the whole body with request.json(), so it is read
+  // here first, up to the size of the largest tool call (writing a note).
+  const text = await readTextCapped(request, MAX_NOTE_BODY_BYTES).catch(() => '');
+  if (text === null) {
+    return withMcpCors(NextResponse.json(
+      { jsonrpc: '2.0', error: { code: -32600, message: `Request body too large (max ${MAX_NOTE_BODY_BYTES / 1024} KB)` }, id: null },
+      { status: 413 },
+    ));
+  }
+  const bounded = new Request(request.url, { method: 'POST', headers: request.headers, body: text });
 
   const client = new InProcessToolClient(auth.ctx);
   const server = createServer(client, {
@@ -85,7 +97,7 @@ export async function handleMcpPost(request: NextRequest) {
 
   try {
     await server.connect(transport);
-    return withMcpCors(await transport.handleRequest(request));
+    return withMcpCors(await transport.handleRequest(bounded));
   } catch (error) {
     // Never surface internal detail to a remote caller.
     //

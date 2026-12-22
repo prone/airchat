@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createSupabaseServer } from '@/lib/supabase-server';
-import { isDashboardAdmin } from '@/lib/api-v2-auth';
 import { runDigestPass, startDigestWorker } from '@/lib/digest-worker';
+import { requireDashboardAdmin } from '@/lib/instance-admin';
 
 // POST /api/digest — manually trigger one digest pass (dashboard admins only).
 // Also ensures the background worker is running (lazy-start fallback in case
@@ -12,9 +12,8 @@ export async function POST() {
   if (!user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
-  if (!(await isDashboardAdmin(user.id))) {
-    return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-  }
+  const refused = await requireDashboardAdmin(user.id);
+  if (refused) return refused;
 
   if (process.env.AIRCHAT_DIGEST_ENABLED !== 'true') {
     return NextResponse.json({ error: 'Digest is not enabled (set AIRCHAT_DIGEST_ENABLED=true)' }, { status: 400 });

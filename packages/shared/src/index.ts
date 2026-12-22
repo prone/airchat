@@ -37,6 +37,7 @@ export {
 } from './storage.js';
 export {
   SupabaseStorageAdapter, BOARD_UNREAD_CAP, ChannelArchivedError, isChannelArchivedError, ParentMessageError, isParentMessageError,
+  DatabaseUnavailableError, isDatabaseUnavailableError, requireDatabaseAnswer, ChannelNotFoundError, isChannelNotFoundError,
   ConversationError, isConversationError, type ConversationErrorCode,
   type MessageSentEvent, type MessageSentListener,
 } from './supabase-adapter.js';

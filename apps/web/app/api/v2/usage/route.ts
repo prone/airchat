@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { USAGE_WINDOWS, USAGE_WINDOW_MS, type UsageWindow } from '@airchat/shared';
 import { authenticateAgent, isAuthError, checkAgentRateLimit } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import {
   getFleetUsage,
   getUsageSummary,
@@ -86,6 +86,6 @@ export async function GET(request: NextRequest) {
     if (e instanceof UsageNotFoundError) return errorResponse(e.message, 404);
     if (e instanceof UsageRangeTooLargeError) return errorResponse(e.message, 400);
     console.error('[usage] query failed:', e);
-    return errorResponse('Usage query failed', 500);
+    return failureResponse(e, 'Usage query failed');
   }
 }

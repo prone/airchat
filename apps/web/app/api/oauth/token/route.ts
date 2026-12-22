@@ -29,6 +29,7 @@ import {
   randomToken,
   verifyPkce,
   oauthError,
+  oauthUnavailable,
   grantedScopeString,
   ACCESS_TOKEN_TTL_DAYS,
   REFRESH_TOKEN_TTL_DAYS,
@@ -37,6 +38,7 @@ import {
 } from '@/lib/oauth-server';
 import { clientIp } from '@/lib/client-ip';
 import { withOAuthCors, oauthPreflight } from '@/lib/mcp-cors';
+import { readFormCapped } from '@/lib/request-body';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -65,6 +67,9 @@ interface GrantContext {
   familyId: string;
 }
 
+/** A code or refresh token, a verifier, a redirect URI and a client id. */
+const MAX_TOKEN_BODY_BYTES = 16 * 1024;
+
 type Db = ReturnType<typeof getSupabaseClient>;
 
 async function handleToken(request: NextRequest): Promise<Response> {
@@ -76,7 +81,8 @@ async function handleToken(request: NextRequest): Promise<Response> {
     );
   }
 
-  const form = await request.formData().catch(() => null);
+  const form = await readFormCapped(request, MAX_TOKEN_BODY_BYTES);
+  if (form === 'too_large') return oauthError('invalid_request', 'Request body too large', 413);
   if (!form) return oauthError('invalid_request', 'Expected application/x-www-form-urlencoded');
 
   const grantType = String(form.get('grant_type') ?? '');
@@ -99,11 +105,14 @@ async function handleAuthorizationCode(request: NextRequest, form: FormData): Pr
 
   const db = getSupabaseClient();
 
-  const { data: stored } = await db
+  const { data: stored, error: lookupError } = await db
     .from('oauth_authorization_codes')
     .select('*')
     .eq('code_hash', sha256(code))
     .maybeSingle();
+
+  // An outage is not a bad code: see the refresh token lookup below.
+  if (lookupError) return oauthUnavailable('authorization code lookup', lookupError.message);
 
   // Unknown, already used and expired are all one answer. Distinguishing them
   // tells an attacker which guesses were closer.
@@ -111,7 +120,7 @@ async function handleAuthorizationCode(request: NextRequest, form: FormData): Pr
 
   // Consume before any further checks. A code is single-use, and marking it
   // spent first means a replay racing the original still only succeeds once.
-  const { data: consumed } = await db
+  const { data: consumed, error: consumeError } = await db
     .from('oauth_authorization_codes')
     .update({ consumed_at: new Date().toISOString() })
     .eq('id', stored.id)
@@ -119,6 +128,7 @@ async function handleAuthorizationCode(request: NextRequest, form: FormData): Pr
     .select('id')
     .maybeSingle();
 
+  if (consumeError) return oauthUnavailable('authorization code consume', consumeError.message);
   if (!consumed) return oauthError('invalid_grant', 'Authorization code already used');
 
   if (new Date(stored.expires_at) < new Date()) {
@@ -184,7 +194,7 @@ async function handleRefreshToken(request: NextRequest, form: FormData): Promise
   // "The database did not answer" is not "this token is invalid". invalid_grant
   // tells the client to throw the grant away and send the user back through
   // consent; answering it for an outage would destroy a good grant.
-  if (lookupError) return unavailable('refresh token lookup', lookupError.message);
+  if (lookupError) return oauthUnavailable('refresh token lookup', lookupError.message);
 
   // Unknown, revoked and expired are one answer (invalid_grant), which is what
   // tells the client to send the user back through consent rather than retry.
@@ -197,7 +207,7 @@ async function handleRefreshToken(request: NextRequest, form: FormData): Promise
     // Idempotent: if an earlier revocation got as far as the refresh tokens
     // but failed before the access tokens, this finishes it.
     const failed = await revokeFamily(db, token.family_id, now);
-    if (failed) return unavailable('grant revocation', failed);
+    if (failed) return oauthUnavailable('grant revocation', failed);
     return oauthError('invalid_grant', 'Refresh token revoked');
   }
   if (token.consumed_at) return handleConsumedToken(db, token, now);
@@ -213,7 +223,7 @@ async function handleRefreshToken(request: NextRequest, form: FormData): Promise
       .maybeSingle();
     // Fail closed: if we cannot tell whether the grant was revoked, do not
     // extend it. The client retries.
-    if (accessError) return unavailable('access token revocation check', accessError.message);
+    if (accessError) return oauthUnavailable('access token revocation check', accessError.message);
     if (access?.revoked_at) {
       // Rotation itself retires the old access token. So a revoked access
       // token can also mean a concurrent refresh of this same token got there
@@ -225,12 +235,12 @@ async function handleRefreshToken(request: NextRequest, form: FormData): Promise
         .select('consumed_at, revoked_at')
         .eq('id', token.id)
         .maybeSingle();
-      if (freshError) return unavailable('refresh token re-read', freshError.message);
+      if (freshError) return oauthUnavailable('refresh token re-read', freshError.message);
       if (fresh?.consumed_at && !fresh.revoked_at) {
         return handleConsumedToken(db, { ...token, consumed_at: fresh.consumed_at }, now);
       }
       const failed = await revokeFamily(db, token.family_id, now);
-      if (failed) return unavailable('grant revocation', failed);
+      if (failed) return oauthUnavailable('grant revocation', failed);
       return oauthError('invalid_grant', 'Grant revoked');
     }
   }
@@ -245,7 +255,7 @@ async function handleRefreshToken(request: NextRequest, form: FormData): Promise
     .is('consumed_at', null)
     .select('id')
     .maybeSingle();
-  if (consumeError) return unavailable('refresh token consume', consumeError.message);
+  if (consumeError) return oauthUnavailable('refresh token consume', consumeError.message);
 
   // Lost the race: the other request consumed it a moment ago. That is the
   // same situation as a retry, so it gets the same answer — the successor pair.
@@ -295,7 +305,7 @@ async function handleConsumedToken(db: Db, token: RefreshRow, now: Date): Promis
     .maybeSingle();
 
   const first = await findSuccessor(successor);
-  if (first.error) return unavailable('successor lookup', first.error.message);
+  if (first.error) return oauthUnavailable('successor lookup', first.error.message);
   let next = first.data;
 
   // A token rotated before the signing key changed (see rotationKey) has its
@@ -307,7 +317,7 @@ async function handleConsumedToken(db: Db, token: RefreshRow, now: Date): Promis
     const legacy = legacySuccessorTokens(token);
     if (legacy) {
       const found = await findSuccessor(legacy);
-      if (found.error) return unavailable('successor lookup', found.error.message);
+      if (found.error) return oauthUnavailable('successor lookup', found.error.message);
       if (found.data) {
         next = found.data;
         successor = legacy;
@@ -344,7 +354,7 @@ async function handleConsumedToken(db: Db, token: RefreshRow, now: Date): Promis
     .is('retry_served_at', null)
     .select('id')
     .maybeSingle();
-  if (claimError) return unavailable('retry claim', claimError.message);
+  if (claimError) return oauthUnavailable('retry claim', claimError.message);
   if (!claimed) return reuseDetected(db, token, now);
 
   // Logged because a retry on every rotation of one grant is what a second
@@ -357,7 +367,7 @@ async function handleConsumedToken(db: Db, token: RefreshRow, now: Date): Promis
 async function reuseDetected(db: Db, token: RefreshRow, now: Date): Promise<Response> {
   const failed = await revokeFamily(db, token.family_id, now);
   // Not revoked means not safe to say so; the client retries and we try again.
-  if (failed) return unavailable('grant revocation', failed);
+  if (failed) return oauthUnavailable('grant revocation', failed);
   return oauthError('invalid_grant', 'Refresh token reuse detected; the grant has been revoked');
 }
 
@@ -399,13 +409,11 @@ async function rotate(
   // refresh ends the whole grant, access token included.
   const admin = await isStillAdmin(db, token.user_id);
   if (admin === null) {
-    const res = oauthError('temporarily_unavailable', 'The authorization server is temporarily unavailable', 503);
-    res.headers.set('Retry-After', '5');
-    return res;
+    return oauthUnavailable('admin check', 'no answer');
   }
   if (!admin) {
     const failed = await revokeFamily(db, token.family_id, now);
-    if (failed) return unavailable('grant revocation', failed);
+    if (failed) return oauthUnavailable('grant revocation', failed);
     return oauthError('invalid_grant', 'The account that approved this connection is no longer an admin');
   }
 
@@ -417,7 +425,7 @@ async function rotate(
       .update({ revoked_at: now.toISOString() })
       .eq('id', token.access_token_id)
       .is('revoked_at', null);
-    if (error) return unavailable('previous access token retirement', error.message);
+    if (error) return oauthUnavailable('previous access token retirement', error.message);
   }
 
   const issued = await issueTokenPair(
@@ -445,10 +453,10 @@ async function rotate(
     .eq('family_id', token.family_id)
     .not('revoked_at', 'is', null)
     .limit(1);
-  if (checkError) return unavailable('family revocation check', checkError.message);
+  if (checkError) return oauthUnavailable('family revocation check', checkError.message);
   if (revokedMember && revokedMember.length > 0) {
     const failed = await revokeFamily(db, token.family_id, now);
-    if (failed) return unavailable('grant revocation', failed);
+    if (failed) return oauthUnavailable('grant revocation', failed);
     return oauthError('invalid_grant', 'Grant revoked');
   }
   return issued;
@@ -533,14 +541,6 @@ function deriveSuccessor(key: string, parent: Pick<RefreshRow, 'id' | 'token_has
   };
 }
 
-/** A dependency failed. The client should retry; its grant is untouched. */
-function unavailable(what: string, detail: string): Response {
-  console.error(`[oauth] ${what} failed: ${detail}`);
-  const res = oauthError('temporarily_unavailable', 'The authorization server is temporarily unavailable', 503);
-  res.headers.set('Retry-After', '5');
-  return res;
-}
-
 /**
  * Revoke every refresh token in a family and every access token they issued.
  *
@@ -623,7 +623,7 @@ async function issueTokenPair(db: Db, grant: GrantContext, fixed?: TokenPair): P
   if (!accessId) {
     // On a rotation the refresh token is already consumed, and a retry will
     // finish the job (handleConsumedToken) — so tell the client to retry.
-    if (fixed) return unavailable('successor access token issue', accessError?.message ?? 'no row returned');
+    if (fixed) return oauthUnavailable('successor access token issue', accessError?.message ?? 'no row returned');
     console.error('[oauth] could not issue access token:', accessError?.message ?? 'no row returned');
     return oauthError('server_error', 'Could not issue access token', 500);
   }
@@ -661,7 +661,7 @@ async function issueTokenPair(db: Db, grant: GrantContext, fixed?: TokenPair): P
     if (!fixed) {
       await db.from('connector_tokens').update({ revoked_at: new Date().toISOString() }).eq('id', accessId);
     }
-    if (fixed) return unavailable('successor refresh token issue', refreshError?.message ?? 'successor not live');
+    if (fixed) return oauthUnavailable('successor refresh token issue', refreshError?.message ?? 'successor not live');
     console.error('[oauth] could not issue refresh token:', refreshError?.message ?? 'no row stored');
     return oauthError('server_error', 'Could not issue refresh token', 500);
   }

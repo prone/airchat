@@ -264,8 +264,11 @@ describe('uploads', () => {
 
   it('refuses content too long to fit the limit without decoding it', async () => {
     const decode = vi.spyOn(Buffer, 'from');
-    const res = await PUT(put('k', { content: 'A'.repeat(14 * 1024 * 1024 + 8), encoding: 'base64' }));
-    expect(res.status).toBe(400);
+    // Just past the limit on the content, within the allowance for the rest
+    // of the body; then past the limit on the body itself.
+    const maxBase64 = Math.ceil((10 * 1024 * 1024) / 3) * 4;
+    expect((await PUT(put('k', { content: 'A'.repeat(maxBase64 + 4), encoding: 'base64' }))).status).toBe(400);
+    expect((await PUT(put('k', { content: 'A'.repeat(14 * 1024 * 1024 + 8), encoding: 'base64' }))).status).toBe(413);
     expect(decode.mock.calls.some((c) => (c as unknown[])[1] === 'base64')).toBe(false);
     expect(upload).not.toHaveBeenCalled();
     decode.mockRestore();

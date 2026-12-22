@@ -19,14 +19,14 @@ const client = {
   redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
 };
 
-const state: { client: typeof client | null; user: { id: string } | null; admin: boolean } = {
-  client, user: null, admin: false,
+const state: { client: typeof client | null; user: { id: string } | null; admin: boolean; clientError: { message: string } | null } = {
+  clientError: null, client, user: null, admin: false,
 };
 
 vi.mock('@/lib/api-v2-auth', () => ({
   getSupabaseClient: () => ({
     from: () => ({
-      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: state.client }) }) }),
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: state.client, error: state.clientError }) }) }),
     }),
   }),
   isDashboardAdmin: async () => state.admin,
@@ -38,7 +38,7 @@ vi.mock('@/lib/supabase-server', () => ({
   }),
 }));
 
-const { GET } = await import('@/app/api/oauth/authorize/route');
+const { GET, validateAuthorizeRequest } = await import('@/app/api/oauth/authorize/route');
 
 const VALID = {
   client_id: 'acl_test',
@@ -60,6 +60,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv('AIRCHAT_PUBLIC_URL', 'https://mcp.airchat.work');
   state.client = client;
+  state.clientError = null;
   state.user = null;
   state.admin = false;
 });
@@ -112,7 +113,40 @@ describe('access control', () => {
   });
 });
 
+describe('the resource parameter', () => {
+  const THIS = 'https://mcp.airchat.work/mcp';
+  beforeEach(() => { state.user = { id: 'user-1' }; state.admin = true; });
+
+  it('is refused when it names something other than this server', async () => {
+    // The token would carry that audience, and /mcp refuses such a token.
+    for (const resource of ['https://other.example/mcp', 'https://mcp.airchat.work', `${THIS}/x`, `${THIS}#a`, 'mcp']) {
+      const res = await GET(authorizeRequest({ resource }));
+      expect(res.status, resource).toBe(400);
+      expect((await res.json()).error, resource).toBe('invalid_target');
+    }
+  });
+
+  it('may be left out, or name this server in any equivalent spelling', async () => {
+    for (const resource of ['', THIS, `${THIS}/`, 'https://MCP.airchat.work:443/mcp']) {
+      expect((await GET(authorizeRequest({ resource }))).status, resource).toBe(307);
+    }
+  });
+
+  it('is stored in the one spelling the MCP endpoint compares with', async () => {
+    const result = await validateAuthorizeRequest(new URLSearchParams({ ...VALID, resource: `${THIS}/` }), THIS);
+    expect(result.ok && result.request.resource).toBe(THIS);
+  });
+});
+
 describe('request validation', () => {
+  it('does not call a client unknown when the database fails', async () => {
+    state.client = null;
+    state.clientError = { message: 'connection reset' };
+    const res = await GET(authorizeRequest());
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toBe('temporarily_unavailable');
+  });
+
   it('rejects an unknown client', async () => {
     state.client = null;
     const res = await GET(authorizeRequest());

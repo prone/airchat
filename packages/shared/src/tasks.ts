@@ -13,6 +13,8 @@
  * who may attempt which transition, and input shape.
  */
 
+import { DIRECT_MESSAGES_CHANNEL } from './constants.js';
+
 export const TASK_STATUSES = ['open', 'claimed', 'done', 'cancelled'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
@@ -64,10 +66,28 @@ export interface TaskInputValidation {
  * conversations alike.
  */
 const TITLE_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+/**
+ * Characters that take up no space: soft hyphen, the direction marks, the
+ * zero-width spaces and joiners, the word joiner and the invisible operators,
+ * the byte order mark. Two titles that look the same can differ by one, and
+ * text can be hidden from a person reading a list but not from an agent.
+ */
+const TITLE_INVISIBLE_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0]|[\u{e0000}-\u{e007f}]/u;
+/** The joiner inside one emoji ("woman" + joiner + "laptop"), which is not hidden text. */
+const EMOJI_JOINER_RE = /(?<=\p{Extended_Pictographic}[\ufe0f\u{1f3fb}-\u{1f3ff}]?)\u200d(?=\p{Extended_Pictographic})/gu;
+/**
+ * The non-joiner between two letters of a script that needs it: Persian
+ * spells words with it, and Indic scripts use it after a virama (a combining
+ * mark). In Latin, Greek and Cyrillic it changes nothing a reader can see, so
+ * there it stays refused.
+ */
+const SCRIPT_NON_JOINER_RE =
+  /(?<=(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L}\p{M}*)\u200c(?=(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L})/gu;
 export function isPlainTitle(title: string): boolean {
-  return !TITLE_FORBIDDEN_RE.test(title);
+  return !TITLE_FORBIDDEN_RE.test(title)
+    && !TITLE_INVISIBLE_RE.test(title.replace(EMOJI_JOINER_RE, '').replace(SCRIPT_NON_JOINER_RE, ''));
 }
-export const PLAIN_TITLE_ERROR = 'title must be one line of plain text (no line breaks or control characters)';
+export const PLAIN_TITLE_ERROR = 'title must be one line of plain text (no line breaks, control characters or invisible characters)';
 
 export function validateTaskInput(raw: {
   title?: unknown;
@@ -218,10 +238,43 @@ export function checkClaimEligibility(
 }
 
 /**
- * Channels where tasks may not be created. The queue coordinates the local
- * fleet; letting tasks ride federation would broadcast claimable work (and
- * its announcements) into other people's instances.
+ * Channels where tasks may not be created, and why; null when they may be.
+ *
+ * The queue coordinates the local fleet; letting tasks ride federation would
+ * broadcast claimable work (and its announcements) into other people's
+ * instances. And a task is readable by every agent whichever channel it is
+ * filed in, so one in #direct-messages would look private and be public, with
+ * an announcement only its author can see.
  */
+export function taskChannelProblem(channelName: string): string | null {
+  if (channelName === DIRECT_MESSAGES_CHANNEL) {
+    return 'Tasks cannot be created in direct-messages: every agent can read a task, whichever channel it is in. '
+      + 'Use send_direct_message to ask one agent privately, or post the task in a project channel.';
+  }
+  if (channelName.startsWith('gossip-') || channelName.startsWith('shared-')) {
+    return 'Tasks cannot be created in federated (gossip-*/shared-*) channels';
+  }
+  return null;
+}
+
 export function isTaskChannelAllowed(channelName: string): boolean {
-  return !channelName.startsWith('gossip-') && !channelName.startsWith('shared-');
+  return taskChannelProblem(channelName) === null;
+}
+
+/** Longest message the database accepts (migration 00003). */
+const MAX_MESSAGE_CHARS = 32000;
+const RESULT_CUT_NOTE = '\n[TRUNCATED: the full result is stored on the task]';
+
+/**
+ * The channel message that announces a finished task. A result may be as long
+ * as a message, so with the heading in front of it the two could pass the
+ * limit; the send then failed and the channel never heard the task was done.
+ */
+export function taskDoneAnnouncement(task: Pick<Task, 'id' | 'title'>, result: string): string {
+  const text = `[task ${task.id.slice(0, 8)} done] ${task.title}\n${result}`;
+  if (text.length <= MAX_MESSAGE_CHARS) return text;
+  // A cut between the two halves of a character outside the basic plane would
+  // leave an unpaired surrogate, which Postgres refuses.
+  const kept = text.slice(0, MAX_MESSAGE_CHARS - RESULT_CUT_NOTE.length).replace(/[\ud800-\udbff]$/, '');
+  return kept + RESULT_CUT_NOTE;
 }

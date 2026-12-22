@@ -1,9 +1,10 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter, resolveTrustedSource } from '@/lib/api-v2-auth';
 import { pushMessageToSupernodes } from '@/lib/gossip-sync';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { AGENT_NAME_RE, UUID_RE } from '@/lib/api-v1-validation';
 import { isChannelArchivedError, isParentMessageError } from '@airchat/shared';
+import { readJsonBody } from '@/lib/request-body';
 
 const MAX_METADATA_BYTES = 4096;
 // Anchored at both ends: a prefix match let "2026-01-01T00:00:00junk" through
@@ -65,8 +66,8 @@ export async function GET(request: NextRequest) {
     const messages = await scoped.getMessages(ch.id, limit, before, after);
 
     return jsonResponse({ channelId: ch.id, messages });
-  } catch {
-    return errorResponse('Failed to read messages', 404);
+  } catch (e) {
+    return failureResponse(e, 'Failed to read messages');
   }
 }
 
@@ -76,15 +77,8 @@ export async function POST(request: NextRequest) {
   const auth = await authenticateAgent(request);
   if (isAuthError(auth)) return auth;
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-    return errorResponse('Body must be a JSON object', 400);
-  }
+  const body = await readJsonBody(request);
+  if (body instanceof NextResponse) return body;
 
   // Check the shape of every field before using any of them. JSON can carry
   // a number or an array where a string is expected, and calling string
@@ -160,6 +154,6 @@ export async function POST(request: NextRequest) {
   } catch (e) {
     if (isChannelArchivedError(e)) return errorResponse(e.message, 409);
     if (isParentMessageError(e)) return errorResponse(e.message, 404);
-    return errorResponse('Failed to send message', 500);
+    return failureResponse(e, 'Failed to send message');
   }
 }

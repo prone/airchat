@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyRegistration } from '@airchat/shared/crypto';
-import { validateCard, RESERVED_AGENT_NAMES } from '@airchat/shared';
+import { validateCard, RESERVED_AGENT_NAMES, isDatabaseUnavailableError } from '@airchat/shared';
 import { getStorageAdapter, forgetCachedAgent } from '@/lib/api-v2-auth';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { clientIp } from '@/lib/client-ip';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
+import { failureResponse } from '@/lib/api-v1-response';
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -67,12 +69,8 @@ export async function POST(request: NextRequest) {
   }
 
   // 2. Parse body
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const body = await readJsonBody(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const { machine_name, agent_name, derived_key_hash, timestamp, nonce, signature, card } = body;
 
@@ -127,7 +125,13 @@ export async function POST(request: NextRequest) {
 
   // 6. Look up machine by name
   const adapter = getStorageAdapter();
-  const machine = await adapter.findMachineByPublicKey(machine_name);
+  let machine;
+  try {
+    machine = await adapter.findMachineByPublicKey(machine_name);
+  } catch (e) {
+    // Not a 403: that tells a machine its key is not accepted here.
+    return failureResponse(e, 'Registration failed');
+  }
   if (!machine || !machine.public_key) {
     // Generic 403 — don't leak machine existence
     return NextResponse.json(FORBIDDEN_RESPONSE, { status: 403 });
@@ -187,7 +191,8 @@ export async function POST(request: NextRequest) {
         );
       }
     }
-  } catch {
+  } catch (e) {
+    if (isDatabaseUnavailableError(e)) return failureResponse(e, 'Registration failed');
     // If count check fails, continue — registerAgent will enforce constraints
   }
 
@@ -203,6 +208,7 @@ export async function POST(request: NextRequest) {
       agent_name: agent.name,
     });
   } catch (err: any) {
+    if (isDatabaseUnavailableError(err)) return failureResponse(err, 'Registration failed');
     const message = err?.message || '';
     if (message.includes('CONFLICT')) {
       return NextResponse.json(

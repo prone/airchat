@@ -13,11 +13,13 @@ import { loadPatternSet } from '@airchat/shared/safety';
 import {
   SupabaseStorageAdapter,
   DASHBOARD_ADMIN_AGENT,
+  requireDatabaseAnswer,
 } from '@airchat/shared';
 import { SupabaseGossipAdapter } from '@airchat/shared/supabase-gossip-adapter';
 import type { Agent, AgentContext, StorageAdapter, GossipStorageAdapter } from '@airchat/shared';
 import { fetchWithTimeout } from '@/lib/supabase-fetch';
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit';
+import { databaseUnavailable, failureResponse } from '@/lib/api-v1-response';
 import { announceMessage } from '@/lib/work-signal';
 import { READ_TOKEN_HEADER, findLiveReadToken } from '@/lib/read-tokens';
 
@@ -271,7 +273,7 @@ async function authenticateReadToken(
   } catch {
     // Unknown is not the same as invalid: do not tell a valid holder that its
     // token is bad because the database hiccuped.
-    return NextResponse.json({ error: 'Authentication unavailable' }, { status: 503 });
+    return databaseUnavailable();
   }
   if (!row) {
     return NextResponse.json({ error: 'Invalid read token' }, { status: 401 });
@@ -419,7 +421,14 @@ export async function authenticateAgent(
 
   let agent = cachedAgent(keyHash);
   if (!agent) {
-    agent = await getStorageAdapter().findAgentByDerivedKeyHash(keyHash);
+    try {
+      agent = await getStorageAdapter().findAgentByDerivedKeyHash(keyHash);
+    } catch (e) {
+      // The key was not judged. A 401 here makes the client install a new key,
+      // which stops every other process of the same agent. Nothing is cached,
+      // so the next request asks again.
+      return failureResponse(e, 'Authentication failed');
+    }
     if (!agent) {
       return NextResponse.json(
         { error: 'Invalid API key' },
@@ -456,13 +465,18 @@ export function isAuthError(
  * True if the given Supabase Auth user id is a dashboard admin (in admin_users).
  * Service-role human endpoints bypass RLS, so they must call this explicitly —
  * an authenticated (signed-up) user is NOT automatically an admin.
+ *
+ * Throws DatabaseUnavailableError when the database does not answer, so a
+ * caller that forgets about it fails instead of granting anything. Routes
+ * that answer in JSON use requireDashboardAdmin (lib/instance-admin).
  */
 export async function isDashboardAdmin(userId: string): Promise<boolean> {
-  const { data } = await getSupabaseClient()
+  const { data, error } = await getSupabaseClient()
     .from('admin_users')
     .select('user_id')
     .eq('user_id', userId)
     .maybeSingle();
+  requireDatabaseAnswer(error, 'Admin check failed');
   return !!data;
 }
 
