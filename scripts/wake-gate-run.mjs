@@ -34,8 +34,14 @@ export async function decide(input, sessionId) {
     }
   }
 
+  // The home folder under both of its names, when HOME is a link.
+  const homes = [homedir()];
+  if (limited && input?.tool_name === 'Read') {
+    try { homes.push(await realpath(homedir())); } catch {}
+  }
+
   const decision = gateDecision(woken, input, (path) => real.get(path) ?? null, {
-    home: homedir(),
+    home: homes,
     calls: limited ? toolCalls(sessionId) : 0,
     linksOf: (path) => links.get(path) ?? null,
   });

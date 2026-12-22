@@ -208,12 +208,27 @@ export function wokenRecord(tier, senders, now, earlier = null) {
  * turns nothing restricts.
  */
 export function hasGateHook(settings) {
+  return gateCommands(settings).length > 0;
+}
+
+/** The commands of the tool gate hooks in a settings file, as Claude Code would run them. */
+export function gateCommands(settings) {
   const entries = settings?.hooks?.PreToolUse;
-  if (!Array.isArray(entries)) return false;
-  return entries.some((entry) =>
-    (entry?.matcher === undefined || entry.matcher === '' || entry.matcher === '*')
-    && Array.isArray(entry?.hooks)
-    && entry.hooks.some((h) => h?.type === 'command' && typeof h.command === 'string' && h.command.includes('wake-gate.mjs')));
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter((entry) => (entry?.matcher === undefined || entry.matcher === '' || entry.matcher === '*') && Array.isArray(entry?.hooks))
+    .flatMap((entry) => entry.hooks)
+    .filter((h) => h?.type === 'command' && typeof h.command === 'string' && h.command.includes('wake-gate.mjs'))
+    .map((h) => h.command);
+}
+
+/**
+ * Message text for a woken turn, with every "@word" pulled apart. A harness
+ * may read "@path/to/file" in a prompt as "attach this file", which would hand
+ * the turn a file without the Read call the gate checks.
+ */
+export function withoutFileReferences(text) {
+  return String(text).replace(/[@\uff20\ufe6b](?=\S)/g, '@ ');
 }
 
 // ── The tool gate ───────────────────────────────────────────────────────────
@@ -271,12 +286,16 @@ function plainFileIn(base, candidate) {
  * Whether a folder can stand as "the project": not "/", and not the home
  * folder or anything above it, where "inside the project" would take in the
  * user's whole account.
+ *
+ * `home` may be a list: HOME can be a link, and the home folder is then
+ * known by two names. The folder must not match any of them.
  */
 export function projectFolder(cwd, home) {
   if (typeof cwd !== 'string' || !cwd) return false;
   const folder = resolve(cwd);
   if (folder === resolve(sep)) return false;
-  return !(typeof home === 'string' && home && isInside(folder, resolve(home)));
+  const homes = (Array.isArray(home) ? home : [home]).filter((h) => typeof h === 'string' && h);
+  return !homes.some((h) => isInside(folder, resolve(h)));
 }
 
 /**
@@ -317,7 +336,7 @@ export function readablePath(cwd, filePath, realPath, realCwd, home = null) {
  *               { tier, senders: string[] }
  * @param input  the PreToolUse hook input (tool_name, tool_input, cwd)
  * @param realPathOf  resolves symlinks for a path, or returns null
- * @param env    { home, calls, linksOf }: the user's home folder, how many
+ * @param env    { home, calls, linksOf }: the user's home folder (or its names), how many
  *               tool calls this woken turn has been allowed so far, and a
  *               function giving the number of names (hard links) a regular
  *               file has, or null when it is not a regular file
