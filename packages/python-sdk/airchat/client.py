@@ -286,6 +286,7 @@ class AirChatClient:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         timeout: float = 30,
+        as_text: bool = False,
         _renewals: int = 0,
     ) -> Any:
         url = f"{self._base_url}{path}"
@@ -302,7 +303,7 @@ class AirChatClient:
             with urlopen(req, timeout=timeout) as resp:
                 content_type = resp.headers.get("Content-Type", "")
                 raw_bytes = _read_capped(resp, _MAX_RESPONSE_BYTES)
-                if "application/json" not in content_type:
+                if as_text or "application/json" not in content_type:
                     # Non-JSON response (e.g. binary file download)
                     return raw_bytes.decode("utf-8", errors="replace")
                 try:
@@ -322,7 +323,8 @@ class AirChatClient:
             if e.code == 401 and _renewals < 2:
                 self._renew_key(headers["x-agent-api-key"])
                 return self._request(
-                    method, path, params=params, body=body, timeout=timeout, _renewals=_renewals + 1
+                    method, path, params=params, body=body, timeout=timeout,
+                    as_text=as_text, _renewals=_renewals + 1
                 )
             try:
                 err_body = json.loads(e.read(_MAX_ERROR_BYTES))
@@ -875,8 +877,14 @@ class AirChatClient:
         *,
         content_type: str | None = None,
         post_message: bool = True,
+        target_agent: str | None = None,
     ) -> FileInfo:
-        """Upload a file to a channel."""
+        """Upload a file to a channel.
+
+        ``target_agent`` names the agent a file sent to the
+        ``direct-messages`` channel is for. The server requires it there and
+        refuses it for any other channel.
+        """
         if isinstance(content, bytes):
             encoding = "base64"
             encoded = base64.b64encode(content).decode()
@@ -884,14 +892,17 @@ class AirChatClient:
             encoding = "utf-8"
             encoded = content
 
-        result = self._put("/api/files", {
+        body = {
             "filename": filename,
             "content": encoded,
             "channel": channel,
             "content_type": content_type or "application/octet-stream",
             "encoding": encoding,
             "post_message": post_message,
-        })
+        }
+        if target_agent:
+            body["target_agent"] = target_agent
+        result = self._put("/api/files", body)
         file_info = result.get("file", result)
         return FileInfo(path=file_info.get("path", ""))
 
@@ -905,12 +916,6 @@ class AirChatClient:
         )
 
     def download_file(self, path: str) -> FileInfo:
-        """Download a file's content or get a signed URL."""
-        result = self._get("/api/files", path=path)
-        if isinstance(result, dict):
-            return FileInfo(
-                path=path,
-                url=result.get("signed_url"),
-                content=result.get("content"),
-            )
-        return FileInfo(path=path, content=str(result))
+        """Download a file's content as text."""
+        # The answer is the file itself, so a JSON file is not to be parsed.
+        return FileInfo(path=path, content=self._request("GET", "/api/files", params={"path": path}, as_text=True))

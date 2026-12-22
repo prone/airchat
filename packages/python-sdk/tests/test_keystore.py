@@ -153,3 +153,36 @@ def test_other_servers_file_name_matches_the_other_clients(tmp_path):
     (tmp_path / "agents" / "box-x.server").write_text("http://a:1")
     # The same value is asserted in packages/shared agent-key-store.test.ts.
     assert AgentKeyStore(tmp_path / "agents", "box-x", "http://nas:3003").path().name == "box-x@1adec03ff21b.key"
+
+
+def test_a_server_in_trouble_does_not_cost_the_agent_its_key(home, make_server, monkeypatch):
+    from airchat.client import AirChatError
+
+    server = make_server()
+    agent = client(server.url)
+    agent._keys.save(OLD)
+    monkeypatch.setattr(Handler, "do_GET", lambda self: self._reply(503, {"error": "x", "code": "database_unavailable"}))
+    with pytest.raises(AirChatError) as failure:
+        agent.check_work()
+    assert failure.value.status == 503
+    assert server.registered == []
+    assert agent._keys.load() == OLD
+
+
+def test_files_carry_the_target_agent_and_json_files_come_back_as_they_are(home, make_server, monkeypatch):
+    server = make_server()
+    agent = client(server.url)
+    agent._keys.save(OLD)
+    puts = []
+
+    def do_PUT(self):
+        puts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self._reply(200, {"file": {"path": "p"}})
+
+    monkeypatch.setattr(Handler, "do_PUT", do_PUT, raising=False)
+    monkeypatch.setattr(Handler, "do_GET", lambda self: self._reply(200, {"a": 1}))
+    agent.upload_file("a", "x", "direct-messages", target_agent="nas-a")
+    agent.upload_file("a", "x", "general")
+    assert puts[0]["target_agent"] == "nas-a"
+    assert "target_agent" not in puts[1]
+    assert agent.download_file("general/a.json").content == '{"a": 1}'

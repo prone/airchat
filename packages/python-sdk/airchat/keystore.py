@@ -88,6 +88,23 @@ class AgentKeyStore:
         except ValueError:
             return ""
 
+    def _label_others(self) -> None:
+        """Every unlabelled key was made with the configured server. Label
+        them all while that is still known: once the setting changes, they
+        would be taken for the new server's and sent to it."""
+        try:
+            keys = list(self._dir.glob("*.key"))
+        except OSError:
+            return
+        for key in keys:
+            label = key.with_suffix(".server")
+            if "@" in key.name or label.exists():
+                continue
+            try:
+                _write_private(label, self.origin)
+            except OSError:
+                pass
+
     def path(self) -> Path:
         plain = self._dir / f"{self._agent}.key"
         label_file = self._dir / f"{self._agent}.server"
@@ -97,6 +114,8 @@ class AgentKeyStore:
         if not label:
             configured = self._configured_origin()
             if not _read(plain) or configured is None or configured == self.origin:
+                if configured == self.origin:
+                    self._label_others()
                 try:
                     _write_private(label_file, self.origin)
                 except OSError:

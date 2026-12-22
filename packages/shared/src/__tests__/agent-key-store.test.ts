@@ -17,14 +17,14 @@ import { keyStore } from '../../../../scripts/key-store.mjs';
 
 const OLD = 'cd'.repeat(32);
 const PRIVATE = 'ab'.repeat(32);
-interface Fake { server: Server; url: string; keys: string[]; registered: Array<Record<string, string>>; valid: string | null }
+interface Fake { status?: number; bodies: any[]; server: Server; url: string; keys: string[]; registered: Array<Record<string, string>>; valid: string | null }
 
 let dir: string;
 let agents: string;
 let fakes: Fake[];
 
 async function fake(): Promise<Fake> {
-  const f: Fake = { server: null as never, url: '', keys: [], registered: [], valid: null };
+  const f: Fake = { server: null as never, url: '', bodies: [], keys: [], registered: [], valid: null };
   f.server = createServer((req, res) => {
     let body = '';
     req.on('data', (d) => { body += d; });
@@ -39,7 +39,9 @@ async function fake(): Promise<Fake> {
       }
       const key = String(req.headers['x-agent-api-key']);
       f.keys.push(key);
-      if (hashKey(key) !== f.valid) res.statusCode = 401;
+      if (body) f.bodies.push(JSON.parse(body));
+      if (f.status) res.statusCode = f.status;
+      else if (hashKey(key) !== f.valid) res.statusCode = 401;
       res.end('{"mentions":[]}');
     });
   });
@@ -95,6 +97,20 @@ describe('an install from before keys were kept per server', () => {
   });
 });
 
+describe.each([
+  ['clients', (url: string) => new AgentKeyStore(agents, 'box-x', url, 'https://d')],
+  ['hooks', (url: string) => keyStore(agents, 'box-x', url)],
+])('keys of agents that have not run since the upgrade (%s)', (_who, open) => {
+  it('are not taken for another server\'s when the setting changes', () => {
+    writeFileSync(join(dir, 'config'), 'AIRCHAT_WEB_URL=http://a:1\n');
+    writeFileSync(join(agents, 'box-other.key'), OLD);
+    open('http://a:1').load();
+    writeFileSync(join(dir, 'config'), 'AIRCHAT_WEB_URL=http://b:1\n');
+    expect(new AgentKeyStore(agents, 'box-other', 'http://b:1', 'https://d').load()).toBeNull();
+    expect(new AgentKeyStore(agents, 'box-other', 'http://a:1', 'https://d').load()).toBe(OLD);
+  });
+});
+
 describe('a 401', () => {
   it('takes the key another process stored instead of registering over it', async () => {
     const a = await fake();
@@ -119,6 +135,29 @@ describe('a 401', () => {
     await Promise.all([c.checkWork(), c.checkWork(), c.checkWork()]);
     expect(a.registered).toHaveLength(1);
     expect(store.load()).not.toBe(OLD);
+  });
+});
+
+describe('a server whose database is down (503)', () => {
+  it('does not cost the agent its key', async () => {
+    const a = await fake();
+    a.status = 503;
+    const store = new AgentKeyStore(agents, 'box-x', a.url, a.url);
+    store.save(OLD);
+    await expect(client(a.url).checkWork()).rejects.toMatchObject({ status: 503 });
+    expect(a.registered).toEqual([]);
+    expect(store.load()).toBe(OLD);
+  });
+});
+
+describe('uploadFile', () => {
+  it('sends the agent a direct-messages file is for, and nothing when there is none', async () => {
+    const a = await fake();
+    const c = client(a.url);
+    await c.uploadFile('f', 'x', 'direct-messages', undefined, undefined, undefined, 'nas-a');
+    await c.uploadFile('f', 'x', 'general');
+    expect(a.bodies[0].target_agent).toBe('nas-a');
+    expect(a.bodies[1]).not.toHaveProperty('target_agent');
   });
 });
 

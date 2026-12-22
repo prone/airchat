@@ -73,6 +73,7 @@ export interface AirChatToolClient {
     contentType?: string,
     encoding?: 'base64' | 'utf-8',
     postMessage?: boolean,
+    targetAgent?: string,
   ): Promise<unknown>;
   readNote(channel: string | null, slug: string, revision?: number): Promise<unknown>;
   writeNote(input: {

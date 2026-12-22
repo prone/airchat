@@ -5,7 +5,7 @@
 //   <agent>.key           the key for the server named in <agent>.server
 //   <agent>@<12 hex>.key  the key for any other server
 
-import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, statSync } from 'fs';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
 import { dirname, join } from 'path';
 import crypto from 'crypto';
 
@@ -42,6 +42,17 @@ function configuredOrigin(agentsDir) {
   try { return new URL(url).origin; } catch { return ''; }
 }
 
+/** Every unlabelled key was made with the configured server; see labelKeyFiles in agent-key-store.ts. */
+function labelKeyFiles(agentsDir, origin) {
+  let names;
+  try { names = readdirSync(agentsDir); } catch { return; }
+  for (const name of names) {
+    const agent = /^([a-z0-9-]+)\.key$/.exec(name)?.[1];
+    if (!agent || names.includes(`${agent}.server`)) continue;
+    try { writePrivate(join(agentsDir, `${agent}.server`), origin); } catch {}
+  }
+}
+
 export function keyStore(agentsDir, agentName, webUrl) {
   const origin = new URL(webUrl).origin;
 
@@ -53,6 +64,7 @@ export function keyStore(agentsDir, agentName, webUrl) {
     if (!label) {
       const configured = configuredOrigin(agentsDir);
       if (!readText(plain) || configured === null || configured === origin) {
+        if (configured === origin) labelKeyFiles(agentsDir, origin);
         try { writePrivate(labelFile, origin); } catch {}
         return plain;
       }

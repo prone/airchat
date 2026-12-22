@@ -66,6 +66,26 @@ function writePrivate(file: string, text: string): void {
   }
 }
 
+/**
+ * Label every key that has no label yet as belonging to `webUrl`'s server.
+ *
+ * Unlabelled keys were made with the server that was configured at the time.
+ * They are all labelled while that is still known: at the first use after an
+ * upgrade, and by setup before it changes the server. Labelled one by one as
+ * each agent next ran, those left over when the setting changed would have
+ * been taken for the new server's and sent to it.
+ */
+export function labelKeyFiles(cacheDir: string, webUrl: string): void {
+  let names: string[];
+  try { names = fs.readdirSync(cacheDir); } catch { return; }
+  const present = new Set(names);
+  for (const name of names) {
+    const agent = /^([a-z0-9-]+)\.key$/.exec(name)?.[1];
+    if (!agent || present.has(`${agent}.server`)) continue;
+    try { writePrivate(path.join(cacheDir, `${agent}.server`), serverOrigin(webUrl)); } catch { /* read-only */ }
+  }
+}
+
 export class AgentKeyStore {
   private readonly origin: string;
 
@@ -91,6 +111,7 @@ export class AgentKeyStore {
     if (!label) {
       const configured = configuredOrigin(this.cacheDir, this.defaultUrl);
       if (!readText(plain) || configured === null || configured === this.origin) {
+        if (configured === this.origin) labelKeyFiles(this.cacheDir, this.origin);
         try { writePrivate(labelFile, this.origin); } catch { /* read-only: the key is still ours to use */ }
         return plain;
       }

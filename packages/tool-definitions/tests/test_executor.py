@@ -29,7 +29,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         kind, out = "application/json", b'{"_airchat": "response", "data": {"ok": true}}'
-        if self.path.startswith("/api/files"):
+        if self.command == "GET" and self.path.startswith("/api/files"):
             kind, out = self.server.file
         self.send_response(200)
         self.send_header("Content-Type", kind)
@@ -37,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(out)
 
-    do_GET = do_POST = _answer
+    do_GET = do_POST = do_PUT = _answer
 
 
 @pytest.fixture
@@ -119,3 +119,9 @@ def test_a_response_past_the_limit_is_not_read(servers, monkeypatch):
 def test_a_task_id_cannot_name_another_endpoint(servers):
     AirChatExecutor(servers[0].url, "k").execute("airchat_update_task", {"task_id": "../dm", "action": "claim"})
     assert servers[0].seen[-1][0] == "/api/v2/tasks/..%2Fdm"
+
+
+def test_an_upload_names_the_agent_it_is_for(servers):
+    args = {"filename": "a", "content": "x", "channel": "direct-messages", "target_agent": "nas-a"}
+    AirChatExecutor(servers[0].url, "k").execute("airchat_upload_file", args)
+    assert json.loads(servers[0].seen[-1][2])["target_agent"] == "nas-a"

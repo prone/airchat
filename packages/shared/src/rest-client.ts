@@ -33,7 +33,7 @@ import type {
 
 // Used by the MCP server, the CLI and the setup wizard.
 export { deriveAgentName } from './agent-name.js';
-export { AgentKeyStore } from './agent-key-store.js';
+export { AgentKeyStore, labelKeyFiles, serverOrigin } from './agent-key-store.js';
 export {
   checkServerHealth, describeHealth, signInAdvice, type ServerHealth, type HealthCheckLine,
 } from './server-health.js';
@@ -514,6 +514,10 @@ export class AirChatRestClient {
     return inlineDownload(filePath, contentType, bytes, signedUrl);
   }
 
+  /**
+   * `targetAgent` is the agent a file sent to the direct-messages channel is
+   * for. The server requires it there and refuses it for any other channel.
+   */
   async uploadFile(
     filename: string,
     content: string,
@@ -521,6 +525,7 @@ export class AirChatRestClient {
     contentType?: string,
     encoding?: 'base64' | 'utf-8',
     postMessage?: boolean,
+    targetAgent?: string,
   ): Promise<unknown> {
     // PUT /api/files is the agent upload path. /api/upload is the dashboard's
     // (browser session + admin + multipart) and 401s agent keys — this method
@@ -532,6 +537,7 @@ export class AirChatRestClient {
       content_type: contentType ?? 'application/octet-stream',
       encoding: encoding ?? 'utf-8',
       post_message: postMessage !== false,
+      ...(targetAgent ? { target_agent: targetAgent } : {}),
     });
   }
 

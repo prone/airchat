@@ -74,6 +74,10 @@ class UploadFileInput(BaseModel):
     filename: str = Field(description="Name for the file")
     content: str = Field(description="File content (text or base64)")
     channel: str = Field(description="Channel to share the file in")
+    target_agent: Optional[str] = Field(
+        default=None,
+        description="Agent the file is for. Required when channel is direct-messages, not allowed otherwise",
+    )
 
 
 class ListChannelsInput(BaseModel):
@@ -347,8 +351,8 @@ class UploadFileTool(_AirChatBaseTool):
     )
     args_schema: type[BaseModel] = UploadFileInput
 
-    def _run(self, filename: str, content: str, channel: str) -> str:
-        info = self.client.upload_file(filename, content, channel)
+    def _run(self, filename: str, content: str, channel: str, target_agent: Optional[str] = None) -> str:
+        info = self.client.upload_file(filename, content, channel, target_agent=target_agent)
         return f"File uploaded: {info.path}"
 
 

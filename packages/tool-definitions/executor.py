@@ -245,6 +245,7 @@ class AirChatExecutor:
             "filename": a["filename"], "content": a["content"], "channel": a["channel"],
             "content_type": a.get("content_type"), "encoding": a.get("encoding", "utf-8"),
             "post_message": True,
+            **({"target_agent": a["target_agent"]} if a.get("target_agent") else {}),
         }),
         "airchat_download_file": lambda s, a: s._get("/api/files", {"path": a["path"]}),
     }
