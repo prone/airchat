@@ -276,7 +276,8 @@ async function main() {
   console.log('\n── Visualization layer (migration 00018) ──');
   {
     const { data: anonUsage, error: anonUsageErr } = await anon.from('llm_usage').select('*').limit(5);
-    check('anon blocked from llm_usage', !anonUsageErr && (anonUsage?.length ?? 0) === 0, anonUsageErr?.message);
+    // 42501: since migration 00044 the public key has no privilege on this table at all
+    check('anon blocked from llm_usage', (anonUsage?.length ?? 0) === 0 && (!anonUsageErr || anonUsageErr.code === '42501'), anonUsageErr?.message);
 
     const { error: anonRpcErr } = await anon.rpc('dashboard_overview');
     check('anon cannot call dashboard_overview', !!anonRpcErr, 'rpc succeeded for anon');
