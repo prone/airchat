@@ -47,6 +47,17 @@ describe('serveTask', () => {
   });
 });
 
+describe('an output too long for a task result', () => {
+  it.each([['model-tasks', 1], ['direct-messages', 0]])('is uploaded in %s %i time(s)', async (channel, uploads) => {
+    const { client, model, updateTask } = setup('long '.repeat(10_000));
+    const uploadFile = vi.fn(async () => ({ file: { path: `${channel}/x.txt` } }));
+    Object.assign(client, { uploadFile });
+    await serveTask(client, { ...task, channels: { name: channel } }, model);
+    expect(uploadFile).toHaveBeenCalledTimes(uploads);
+    expect(String(updateTask.mock.calls[1][2])).toContain(uploads ? 'full text uploaded' : '[truncated');
+  });
+});
+
 describe('completeTask', () => {
   it('answers a refused result with a short error, once', async () => {
     const { client, updateTask } = setup('x');

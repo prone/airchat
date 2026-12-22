@@ -488,6 +488,7 @@ export async function uploadFile(
   contentType?: string,
   encoding?: 'base64' | 'utf-8',
   postMessage?: boolean,
+  targetAgent?: string,
 ) {
-  return client.uploadFile(filename, content, channel, contentType, encoding, postMessage);
+  return client.uploadFile(filename, content, channel, contentType, encoding, postMessage, targetAgent);
 }

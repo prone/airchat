@@ -5,7 +5,7 @@
  * tested.
  */
 
-import { modelMatches } from '@airchat/shared';
+import { DIRECT_MESSAGES_CHANNEL, modelMatches } from '@airchat/shared';
 import type { AirChatRestClient } from '@airchat/shared/rest-client';
 import type { BackendUsage, DiscoveredModel, ModelBackend } from './backends.js';
 import type { TokenBudget } from './limits.js';
@@ -84,6 +84,9 @@ async function uploadOverflow(
   try {
     const channel = task.channels?.name ?? await channelNameById(client, task.channel_id);
     if (!channel) return { error: `channel ${task.channel_id ?? '(missing)'} not resolvable` };
+    // A file there needs a named recipient, and a result is for whoever reads
+    // the task. New tasks cannot be posted there; an old one may still be open.
+    if (channel === DIRECT_MESSAGES_CHANNEL) return { error: 'files cannot be shared in direct-messages' };
     const raw = await client.uploadFile(
       overflowFilename(task.id, kind),
       content,

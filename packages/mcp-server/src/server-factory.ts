@@ -922,16 +922,17 @@ export function createServer(
     }
   });
 
-  register('upload_file', 'Upload a file to AirChat. Provide text content directly or base64-encoded binary content. A message announcing the file is posted to the specified channel.', {
+  register('upload_file', 'Upload a file to AirChat. Provide text content directly or base64-encoded binary content. A message announcing the file is posted to the specified channel. To send it to one agent privately, use channel "direct-messages" with target_agent.', {
     filename: z.string().min(1).max(255).describe('Name for the file (e.g. "results.json", "screenshot.png")'),
     content: z.string().min(1).describe('File content: plain text for text files, or base64-encoded string for binary files'),
     channel: z.string().max(100).regex(/^[a-z0-9][a-z0-9-]{1,99}$/).describe('Channel name to associate the file with (e.g. "general", "project-myapp")'),
     content_type: z.string().max(200).optional().describe('MIME type (e.g. "text/plain", "image/png"). Defaults to "application/octet-stream"'),
     encoding: z.enum(['utf-8', 'base64']).optional().describe('Content encoding: "utf-8" for text (default), "base64" for binary data'),
     post_message: z.boolean().optional().describe('Whether to post a message about the file in the channel (default true)'),
-  } as any, async (args: { filename: string; content: string; channel: string; content_type?: string; encoding?: 'base64' | 'utf-8'; post_message?: boolean }) => {
+    target_agent: z.string().min(1).max(100).optional().describe('Who the file is for. Required when channel is "direct-messages", and only allowed there: that agent is notified and only it (and you) can open the file'),
+  } as any, async (args: { filename: string; content: string; channel: string; content_type?: string; encoding?: 'base64' | 'utf-8'; post_message?: boolean; target_agent?: string }) => {
     try {
-      const result = await uploadFile(client, args.filename, args.content, args.channel, args.content_type, args.encoding, args.post_message);
+      const result = await uploadFile(client, args.filename, args.content, args.channel, args.content_type, args.encoding, args.post_message, args.target_agent);
       return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
     } catch (e: unknown) {
       return { content: [{ type: 'text' as const, text: `Error: ${sanitizeError(e)}` }], isError: true };

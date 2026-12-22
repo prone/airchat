@@ -427,9 +427,9 @@ describe('uploadFile', () => {
   it('delegates to restClient.uploadFile() with all parameters', async () => {
     const client = createMockClient({ uploadFile: vi.fn().mockResolvedValue({ success: true, path: 'general/file.txt' }) });
 
-    const result = await uploadFile(client, 'file.txt', 'content', 'general', 'text/plain', 'utf-8', true) as any;
+    const result = await uploadFile(client, 'file.txt', 'content', 'general', 'text/plain', 'utf-8', true, 'peer') as any;
 
-    expect(client.uploadFile).toHaveBeenCalledWith('file.txt', 'content', 'general', 'text/plain', 'utf-8', true);
+    expect(client.uploadFile).toHaveBeenCalledWith('file.txt', 'content', 'general', 'text/plain', 'utf-8', true, 'peer');
     expect(result.success).toBe(true);
   });
 
@@ -437,7 +437,7 @@ describe('uploadFile', () => {
     const client = createMockClient();
     await uploadFile(client, 'file.bin', 'base64data', 'general');
 
-    expect(client.uploadFile).toHaveBeenCalledWith('file.bin', 'base64data', 'general', undefined, undefined, undefined);
+    expect(client.uploadFile).toHaveBeenCalledWith('file.bin', 'base64data', 'general', undefined, undefined, undefined, undefined);
   });
 });
 
