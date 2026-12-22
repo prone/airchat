@@ -24,8 +24,14 @@ const MAX_PEER_SYNC_BYTES = 8 * 1024 * 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Channel names follow the same rule as agent names: lowercase, digits, hyphens. */
 const CHANNEL_NAME_RE = /^[a-z0-9][a-z0-9-]{1,99}$/;
-/** Most messages and retractions taken from one sync response (we ask for 100). */
-const MAX_ITEMS_PER_SYNC = 100;
+/** Messages asked for per sync request. */
+const SYNC_PAGE_SIZE = 100;
+/** Most messages and retractions taken from one sync response. */
+const MAX_ITEMS_PER_SYNC = 200;
+/** Most pages read from one peer per sync; the next sync carries on from there. */
+const MAX_PAGES_PER_SYNC = 10;
+/** Older messages are refused, so a first sync starts here. */
+const MAX_MESSAGE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_RETRACTION_REASON_LENGTH = 500;
 
 // ── Guardrails sidecar config ────────────────────────────────────────────────
@@ -100,6 +106,14 @@ const AGENT_FLAG_THRESHOLD = 3;
 const AGENT_QUARANTINE_MS = 24 * 60 * 60 * 1000;
 const PEER_FLAG_THRESHOLD = 10;
 
+// What one peer may add to this instance per hour. Each message can name a new
+// channel or author, and every new name becomes a permanent row and an entry in
+// every agent's channel list. Messages for names that already exist are not
+// limited by this.
+const NEW_NAMES_WINDOW_MS = 60 * 60 * 1000;
+const MAX_NEW_CHANNELS_PER_PEER = 20;
+const MAX_NEW_AUTHORS_PER_PEER = 100;
+
 let lastQuarantineCleanupAt = 0;
 
 // ── Instance config cache ───────────────────────────────────────────────────
@@ -162,7 +176,6 @@ async function syncFromPeer(peer: GossipPeer): Promise<void> {
   const config = await getCachedInstanceConfig(gossip);
   if (!config?.gossip_enabled) return;
 
-  const since = peer.last_sync_at ?? new Date(0).toISOString();
   const privateKey = await getPrivateKey();
 
   // Requests to a peer are signed with the instance key; without it there is
@@ -173,85 +186,118 @@ async function syncFromPeer(peer: GossipPeer): Promise<void> {
   }
 
   try {
-    const requestedAt = new Date().toISOString();
-    const url = `${peer.endpoint}/api/v2/gossip/sync?since=${encodeURIComponent(since)}&limit=${MAX_ITEMS_PER_SYNC}&scope=${peer.federation_scope}`;
-
-    const res = await fetchPeerUrl(url, {
-      headers: signPeerRequest(privateKey, {
-        method: 'GET',
-        url,
-        senderFingerprint: config.fingerprint,
-        recipientFingerprint: peer.fingerprint,
-        timestamp: requestedAt,
-      }),
-      timeoutMs: 15000,
-    });
-
-    if (!res.ok) {
-      await recordSyncError(gossip, peer, `HTTP ${res.status}`);
-      return;
+    // A copy: its cursor and counters move on with every page.
+    const current = { ...peer };
+    for (let page = 0; page < MAX_PAGES_PER_SYNC; page++) {
+      if (!(await syncPage(current, config, privateKey, gossip))) break;
     }
-
-    // Everything in the response is chosen by the peer, so nothing about its
-    // shape is assumed: wrong types become empty lists, and oversized lists
-    // are cut to what was asked for.
-    // Its size is the peer's choice too: read with a limit, so one peer cannot
-    // fill this server's memory with a single answer.
-    const raw = (await readJsonCapped(res, MAX_PEER_SYNC_BYTES)) as Record<string, unknown> | null;
-    // Unwrap AirChat response envelope if present
-    const unwrapped = (raw && typeof raw === 'object' ? (raw.data ?? raw) : null) as Record<string, unknown> | null;
-    const asList = (value: unknown): unknown[] =>
-      Array.isArray(value) ? value.slice(0, MAX_ITEMS_PER_SYNC) : [];
-    const syncTimestamp = unwrapped?.sync_timestamp;
-    const syncTimestampMs = typeof syncTimestamp === 'string' ? new Date(syncTimestamp).getTime() : NaN;
-    const data = {
-      messages: asList(unwrapped?.messages) as Array<Record<string, unknown>>,
-      retractions: asList(unwrapped?.retractions),
-      // The cursor for the next sync. A missing, unreadable or future value
-      // falls back to when this request was sent, which can only cause a
-      // re-read, never a gap.
-      sync_timestamp:
-        !isNaN(syncTimestampMs) && syncTimestampMs <= Date.now() + 5 * 60 * 1000
-          ? (syncTimestamp as string)
-          : requestedAt,
-    };
-
-    const { stored: received, quarantined } = await processInboundMessages(data.messages, peer, gossip);
-
-    if (received > 0 || quarantined > 0) {
-      console.log(`[gossip] Sync from ${sanitizeForLog(peer.display_name || peer.fingerprint)}: ${received} stored, ${quarantined} quarantined`);
-    }
-
-    await processRetractions(data.retractions, gossip);
-
-    // Skip the peer-row write on quiet syncs: only write when something
-    // arrived, when a previous error needs clearing, or when the sync cursor
-    // is stale enough to warrant a heartbeat. An idle empty sync stays
-    // correct without advancing the cursor — the peer just re-answers a
-    // slightly wider (still empty) window next tick.
-    const gotTraffic = received > 0 || quarantined > 0 || data.retractions.length > 0;
-    const lastSyncMs = peer.last_sync_at ? new Date(peer.last_sync_at).getTime() : 0;
-    const heartbeatDue = Date.now() - lastSyncMs >= SYNC_HEARTBEAT_MS;
-    if (gotTraffic || peer.last_sync_error != null || heartbeatDue) {
-      await gossip.updatePeer(peer.id, {
-        last_sync_at: data.sync_timestamp,
-        last_sync_error: null,
-        messages_received: (peer.messages_received ?? 0) + received,
-        messages_quarantined: (peer.messages_quarantined ?? 0) + quarantined,
-      } as Partial<GossipPeer>);
-    }
-
-    // Circuit breaker: check peer suspension
-    if (quarantined >= PEER_FLAG_THRESHOLD) {
-      await suspendPeer(gossip, peer.id, `Auto-suspended: ${quarantined} messages quarantined in single sync`);
-    } else if ((peer.messages_quarantined ?? 0) + quarantined >= PEER_FLAG_THRESHOLD * 2) {
-      await checkPeerSuspension(gossip, peer.id);
-    }
-
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await recordSyncError(gossip, peer, msg);
   }
+}
+
+/** Fetch and store one page. True when there is another one to read. */
+async function syncPage(
+  peer: GossipPeer,
+  config: GossipInstanceConfig,
+  privateKey: string,
+  gossip: GossipStorageAdapter,
+): Promise<boolean> {
+  const since = peer.last_sync_at ?? new Date(Date.now() - MAX_MESSAGE_AGE_MS).toISOString();
+  const requestedAt = new Date().toISOString();
+  const url = `${peer.endpoint}/api/v2/gossip/sync?since=${encodeURIComponent(since)}&limit=${SYNC_PAGE_SIZE}&scope=${peer.federation_scope}`;
+
+  const res = await fetchPeerUrl(url, {
+    headers: signPeerRequest(privateKey, {
+      method: 'GET',
+      url,
+      senderFingerprint: config.fingerprint,
+      recipientFingerprint: peer.fingerprint,
+      timestamp: requestedAt,
+    }),
+    timeoutMs: 15000,
+  });
+
+  if (!res.ok) {
+    await recordSyncError(gossip, peer, `HTTP ${res.status}`);
+    return false;
+  }
+
+  // Everything in the response is chosen by the peer, so nothing about its
+  // shape is assumed: wrong types become empty lists, and oversized lists are
+  // cut. Its size is the peer's choice too: read with a limit, so one peer
+  // cannot fill this server's memory with a single answer.
+  const raw = (await readJsonCapped(res, MAX_PEER_SYNC_BYTES)) as Record<string, unknown> | null;
+  // Unwrap AirChat response envelope if present
+  const answer = (raw && typeof raw === 'object' ? (raw.data ?? raw) : null) as Record<string, unknown> | null;
+  const asList = (value: unknown): unknown[] =>
+    Array.isArray(value) ? value.slice(0, MAX_ITEMS_PER_SYNC) : [];
+  const messages = asList(answer?.messages) as Array<Record<string, unknown>>;
+  const retractions = asList(answer?.retractions);
+  const { cursor, hasMore } = nextCursor(answer, messages, since, requestedAt);
+
+  const { stored: received, quarantined } = await processInboundMessages(messages, peer, gossip);
+
+  if (received > 0 || quarantined > 0) {
+    console.log(`[gossip] Sync from ${sanitizeForLog(peer.display_name || peer.fingerprint)}: ${received} stored, ${quarantined} quarantined`);
+  }
+
+  await processRetractions(retractions, gossip);
+
+  // Skip the peer-row write on quiet syncs: only write when something arrived,
+  // when there is another page, when a previous error needs clearing, or when
+  // the sync cursor is stale enough to warrant a heartbeat. An idle empty sync
+  // stays correct without advancing the cursor — the peer just re-answers a
+  // slightly wider (still empty) window next tick.
+  const gotTraffic = received > 0 || quarantined > 0 || retractions.length > 0 || hasMore;
+  const lastSyncMs = peer.last_sync_at ? new Date(peer.last_sync_at).getTime() : 0;
+  const heartbeatDue = Date.now() - lastSyncMs >= SYNC_HEARTBEAT_MS;
+  if (gotTraffic || peer.last_sync_error != null || heartbeatDue) {
+    const updates: Partial<GossipPeer> = {
+      last_sync_at: cursor,
+      last_sync_error: null,
+      messages_received: (peer.messages_received ?? 0) + received,
+      messages_quarantined: (peer.messages_quarantined ?? 0) + quarantined,
+    };
+    await gossip.updatePeer(peer.id, updates);
+    // The next page starts from here.
+    Object.assign(peer, updates);
+  }
+
+  const suspended = await checkPeerCircuitBreaker(gossip, peer, quarantined);
+  return hasMore && !suspended;
+}
+
+/**
+ * Where the next request to this peer starts, and whether to make it now.
+ *
+ * `sync_timestamp` is the peer's cursor. A missing, unreadable or future value
+ * falls back to when this request was sent.
+ *
+ * A peer from before `has_more` sends the current time even when it had more
+ * messages than it could fit, and the rest would be skipped. A full page from
+ * such a peer is ordered by created_at, so the last one is the cursor.
+ */
+function nextCursor(
+  answer: Record<string, unknown> | null,
+  messages: Array<Record<string, unknown>>,
+  since: string,
+  requestedAt: string,
+): { cursor: string; hasMore: boolean } {
+  const usable = (value: unknown): value is string => {
+    const ms = typeof value === 'string' ? new Date(value).getTime() : NaN;
+    return !isNaN(ms) && ms <= Date.now() + 5 * 60 * 1000;
+  };
+  // Asking again from the same place would get the same page.
+  const isAhead = (value: string) => value !== since && new Date(value).getTime() >= new Date(since).getTime();
+
+  if (typeof answer?.has_more !== 'boolean' && messages.length >= SYNC_PAGE_SIZE) {
+    const last = messages[messages.length - 1]?.created_at;
+    if (usable(last) && isAhead(last)) return { cursor: last, hasMore: true };
+  }
+  const cursor = usable(answer?.sync_timestamp) ? answer.sync_timestamp : requestedAt;
+  return { cursor, hasMore: answer?.has_more === true && isAhead(cursor) };
 }
 
 // ── Process inbound message ─────────────────────────────────────────────────
@@ -271,11 +317,33 @@ export function peerMayCarryChannel(peer: Pick<GossipPeer, 'federation_scope'>, 
   return false;
 }
 
+/** The original of a relayed message, as kept in gossip_message_origins.envelope. */
+export interface StoredEnvelope {
+  message_id: string;
+  channel_name: string;
+  origin_instance: string;
+  author_agent: string;
+  content: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+  federation_scope: 'peers' | 'global';
+  signature: string;
+  origin_public_key: string;
+}
+
+/** What every message of one delivery is checked against. */
+interface InboundContext {
+  patterns: PatternSet;
+  ownFingerprint: string | null;
+  /** First block of the local id of a message from each peer we have. */
+  peerPrefixes: string[];
+}
+
 async function processInboundMessage(
   raw: Record<string, unknown>,
   peer: GossipPeer,
   gossip: GossipStorageAdapter,
-  patterns: PatternSet
+  { patterns, ownFingerprint, peerPrefixes }: InboundContext,
 ): Promise<InboundResult> {
   // Every field below was chosen by another instance. Types are checked before
   // anything is used, so a wrong type rejects this one message rather than
@@ -312,13 +380,14 @@ async function processInboundMessage(
     return 'rejected';
   }
 
-  // Defense-in-depth: strip HTML tags from federated content to prevent stored XSS
+  // Defense-in-depth: strip HTML tags from federated content to prevent stored
+  // XSS. Only the stored text: the signature covers what the origin wrote.
   const content = stripHtmlTags(rawContent);
   if (!content) return 'rejected';
 
   // Federated channels have tighter size limits than local ones.
   const maxContent = channelName.startsWith('gossip-') ? 500 : 2000;
-  if (content.length > maxContent) return 'rejected';
+  if (rawContent.length > maxContent) return 'rejected';
   if (metadata && JSON.stringify(metadata).length > 1024) return 'rejected';
 
   // Validate hop_count
@@ -330,7 +399,7 @@ async function processInboundMessage(
 
   // Validate timestamp
   const messageAge = Date.now() - new Date(createdAt).getTime();
-  if (isNaN(messageAge) || messageAge < -5 * 60 * 1000 || messageAge > 7 * 24 * 60 * 60 * 1000) {
+  if (isNaN(messageAge) || messageAge < -5 * 60 * 1000 || messageAge > MAX_MESSAGE_AGE_MS) {
     return 'rejected';
   }
 
@@ -376,7 +445,7 @@ async function processInboundMessage(
     channel_name: channelName,
     origin_instance: originInstance,
     author_agent: authorDisplay,
-    content,
+    content: rawContent,
     metadata,
     created_at: createdAt,
     signature: envelopeSignature,
@@ -394,11 +463,25 @@ async function processInboundMessage(
   const idSuffix = remoteMessageId.toLowerCase().replace(/^[0-9a-f]{8}-/, '');
   const localMessageId = `${peer.fingerprint.slice(0, 8)}-${idSuffix}`;
 
-  // Dedup: check both namespaced ID and origin-based dedup
+  // Our own message, brought back by a peer. (An older relay signs it as its
+  // own, but its id still starts with our fingerprint.)
+  const remoteId = remoteMessageId.toLowerCase();
+  if (originInstance === ownFingerprint) return 'duplicate';
+  if (rawHopCount > 0 && ownFingerprint && remoteId.startsWith(`${ownFingerprint.slice(0, 8)}-`)) return 'duplicate';
+
+  // The same message, already here: from this peer, or from any other. It is
+  // the same one when its origin is, so a peer cannot block another
+  // instance's message by sending one of its own with a matching id. An older
+  // relay hands on our id for it, which is the last candidate.
   if (await gossip.messageExists(localMessageId)) return 'duplicate';
-  // Cross-peer dedup: reject if same origin message was already received from another peer
-  const originLocalId = `${originInstance.slice(0, 8)}-${idSuffix}`;
-  if (originLocalId !== localMessageId && await gossip.messageExists(originLocalId)) return 'duplicate';
+  const candidates = [...new Set([
+    ...[...peerPrefixes, originInstance.slice(0, 8)].map((prefix) => `${prefix}-${idSuffix}`),
+    remoteId,
+  ])];
+  const known = await gossip.getMessageOrigins(candidates);
+  if (known.some((row) => row.origin_instance_fingerprint === originInstance || row.message_id === remoteId)) {
+    return 'duplicate';
+  }
 
   // Agent quarantine check (persistent — survives restarts). Keyed on the
   // stored agent name rather than the raw author string, so spelling variants
@@ -407,20 +490,26 @@ async function processInboundMessage(
   if (await gossip.isAgentQuarantined(agentKey)) return 'rejected';
 
   // Classify what the peer actually sent, including metadata we will not keep.
-  const classification = classifyMessage(content, metadata, patterns);
+  const classification = classifyInbound(rawContent, content, metadata, patterns);
   const isQuarantined = classification.label === 'quarantined';
 
   // Find or create channel (only federated types reach here)
   const type = channelName.startsWith('gossip-') ? 'gossip' : 'shared';
   const scope = channelName.startsWith('gossip-') ? 'global' : 'peers';
-  const channelId = await gossip.findOrCreateChannelId(channelName, type, scope);
+  const channelId = await findOrCreateWithin(
+    newChannels, MAX_NEW_CHANNELS_PER_PEER, peer, 'channels',
+    (create) => gossip.findOrCreateChannelId(channelName, type, scope, create),
+  );
   if (!channelId) return 'rejected';
 
   // Find or create the placeholder agent for this remote author. Returns
   // nothing if that name is held by an agent that is not this remote author
   // (for instance an agent on this instance), in which case the message is
   // refused rather than attributed to someone else.
-  const agentId = await gossip.findOrCreateRemoteAgent(authorDisplay, peer.fingerprint, originInstance);
+  const agentId = await findOrCreateWithin(
+    newAuthors, MAX_NEW_AUTHORS_PER_PEER, peer, 'authors',
+    (create) => gossip.findOrCreateRemoteAgent(authorDisplay, peer.fingerprint, originInstance, create),
+  );
   if (!agentId) return 'rejected';
 
   // Store. Keys that only this server may assign (`source`, `user_email`,
@@ -448,7 +537,19 @@ async function processInboundMessage(
 
   if (!stored) return 'rejected';
 
-  await gossip.trackMessageOrigin(localMessageId, peer.id, originInstance);
+  const original: StoredEnvelope = {
+    message_id: remoteMessageId,
+    channel_name: channelName,
+    origin_instance: originInstance,
+    author_agent: authorDisplay,
+    content: rawContent,
+    metadata,
+    created_at: createdAt,
+    federation_scope: envelope.federation_scope,
+    signature: envelopeSignature,
+    origin_public_key: originPublicKey,
+  };
+  await gossip.trackMessageOrigin(localMessageId, peer.id, originInstance, JSON.stringify(original));
 
   // Only track flags for labels indicating actual safety concerns
   const safetyConcernLabels = new Set(['contains-instructions', 'requests-data', 'references-tools', 'high-entropy', 'quarantined']);
@@ -494,6 +595,50 @@ async function processInboundMessage(
   }
 
   return isQuarantined ? 'quarantined' : 'stored';
+}
+
+/**
+ * Classify a message as it will be read and as it was sent. They differ when
+ * tags were removed: "ig<b>nore previous instructions" only shows its meaning
+ * without them, and something hidden inside a tag only with them.
+ */
+function classifyInbound(raw: string, stripped: string, metadata: Record<string, unknown> | null, patterns: PatternSet) {
+  const result = classifyMessage(stripped, metadata, patterns);
+  if (raw === stripped || result.label === 'quarantined') return result;
+  const asSent = classifyMessage(raw, metadata, patterns);
+  return asSent.label === 'quarantined' ? asSent : result;
+}
+
+// ── New names per peer ──────────────────────────────────────────────────────
+
+const newChannels = new Map<string, number[]>();
+const newAuthors = new Map<string, number[]>();
+
+/** Look a name up, and create it only while the peer has some allowance left. */
+async function findOrCreateWithin(
+  created: Map<string, number[]>,
+  max: number,
+  peer: GossipPeer,
+  what: string,
+  findOrCreate: (create: boolean) => Promise<string | null>,
+): Promise<string | null> {
+  const existing = await findOrCreate(false);
+  if (existing) return existing;
+
+  const recent = (created.get(peer.id) ?? []).filter((at) => Date.now() - at < NEW_NAMES_WINDOW_MS);
+  if (recent.length >= max) {
+    console.log(`[gossip] ${sanitizeForLog(peer.display_name || peer.fingerprint)} reached the limit of ${max} new ${what} per hour; message dropped`);
+    return null;
+  }
+  const id = await findOrCreate(true);
+  if (id) created.set(peer.id, [...recent, Date.now()]);
+  return id;
+}
+
+/** Test hook: forget what peers have created. */
+export function resetPeerAllowances(): void {
+  newChannels.clear();
+  newAuthors.clear();
 }
 
 // ── Process retractions ─────────────────────────────────────────────────────
@@ -614,15 +759,44 @@ async function suspendPeer(gossip: GossipStorageAdapter, peerId: string, reason:
   console.log(`[gossip] Peer suspended: ${sanitizeForLog(peerId)} — ${sanitizeForLog(reason)}`);
 }
 
-async function checkPeerSuspension(gossip: GossipStorageAdapter, peerId: string): Promise<void> {
+async function checkPeerSuspension(gossip: GossipStorageAdapter, peerId: string): Promise<boolean> {
   const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   const messageIds = await gossip.getMessageIdsFromPeer(peerId, oneDayAgo);
-  if (!messageIds.length) return;
+  if (!messageIds.length) return false;
 
   const quarantinedCount = await gossip.countQuarantinedInIds(messageIds);
   if (quarantinedCount >= PEER_FLAG_THRESHOLD) {
     await suspendPeer(gossip, peerId, `Auto-suspended: ${quarantinedCount} quarantined messages in 24 hours`);
+    return true;
   }
+  return false;
+}
+
+/** Suspend a peer that delivers too many quarantined messages. True if it was. */
+async function checkPeerCircuitBreaker(gossip: GossipStorageAdapter, peer: GossipPeer, quarantined: number): Promise<boolean> {
+  if (quarantined === 0) return false;
+  if (quarantined >= PEER_FLAG_THRESHOLD) {
+    await suspendPeer(gossip, peer.id, `Auto-suspended: ${quarantined} messages quarantined in one delivery`);
+    return true;
+  }
+  if ((peer.messages_quarantined ?? 0) >= PEER_FLAG_THRESHOLD * 2) return checkPeerSuspension(gossip, peer.id);
+  return false;
+}
+
+/** Count what a push delivered, and apply the same circuit breaker as a pull. */
+export async function recordPushOutcome(
+  peer: GossipPeer,
+  stored: number,
+  quarantined: number,
+  gossip: GossipStorageAdapter,
+): Promise<void> {
+  if (stored === 0) return;
+  const counters = {
+    messages_received: (peer.messages_received ?? 0) + stored,
+    messages_quarantined: (peer.messages_quarantined ?? 0) + quarantined,
+  };
+  await gossip.updatePeer(peer.id, counters);
+  await checkPeerCircuitBreaker(gossip, { ...peer, ...counters }, quarantined);
 }
 
 // ── Background sync loop ────────────────────────────────────────────────────
@@ -727,12 +901,32 @@ async function syncLoop(): Promise<void> {
  * Process an array of inbound messages from a peer.
  * Used by both the pull-sync loop and the push endpoint.
  */
-export async function processInboundMessages(
+export function processInboundMessages(
   messages: Array<Record<string, unknown>>,
   peer: GossipPeer,
   gossip: GossipStorageAdapter
 ): Promise<{ stored: number; quarantined: number }> {
+  // One delivery at a time. Two peers handing over the same message at the
+  // same moment would each find that it is not here yet.
+  const result = inboundQueue.then(() => processDelivery(messages, peer, gossip));
+  inboundQueue = result.catch(() => {});
+  return result;
+}
+
+let inboundQueue: Promise<unknown> = Promise.resolve();
+
+async function processDelivery(
+  messages: Array<Record<string, unknown>>,
+  peer: GossipPeer,
+  gossip: GossipStorageAdapter
+): Promise<{ stored: number; quarantined: number }> {
+  if (messages.length === 0) return { stored: 0, quarantined: 0 };
   if (!patternSet) patternSet = loadPatternSet();
+  const context: InboundContext = {
+    patterns: patternSet,
+    ownFingerprint: (await getCachedInstanceConfig(gossip))?.fingerprint ?? null,
+    peerPrefixes: (await gossip.listPeers()).map((p) => p.fingerprint.slice(0, 8)),
+  };
 
   let stored = 0;
   let quarantined = 0;
@@ -742,7 +936,7 @@ export async function processInboundMessages(
     // being stored, is dropped without taking the rest of the batch with it.
     let result: InboundResult;
     try {
-      result = await processInboundMessage(msg, peer, gossip, patternSet);
+      result = await processInboundMessage(msg, peer, gossip, context);
     } catch {
       result = 'rejected';
     }

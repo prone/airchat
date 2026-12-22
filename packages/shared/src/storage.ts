@@ -445,6 +445,13 @@ export interface GossipRetraction {
   signature: string | null;
 }
 
+export interface GossipOutboundPage {
+  messages: Record<string, unknown>[];
+  retractions: GossipRetraction[];
+  next_cursor: string;
+  has_more: boolean;
+}
+
 export interface QuarantinedMessage {
   id: string;
   content: string;
@@ -497,30 +504,37 @@ export interface GossipStorageAdapter {
   }): Promise<void>;
 
   // ── Sync Queries ────────────────────────────────────────────────────────
-  /** Get federated messages since timestamp for a peer's scope. */
-  getFederatedMessages(opts: {
+  /**
+   * One page of what a peer may have, in the order it arrived on this
+   * instance, with the cursor for the next page. Rows with `envelope` are
+   * relayed: it holds the original as its origin signed it.
+   */
+  getOutboundPage(opts: {
     since: string;
     limit: number;
     scopeFilter: string[];
-  }): Promise<Record<string, unknown>[]>;
-
-  /** Get retractions since timestamp. */
-  getRetractionsSince(since: string, limit: number): Promise<GossipRetraction[]>;
+    peerId: string;
+    peerFingerprint: string;
+  }): Promise<GossipOutboundPage>;
 
   // ── Inbound Message Processing ──────────────────────────────────────────
   /** Check if a message exists by ID (for dedup). */
   messageExists(id: string): Promise<boolean>;
 
-  /** Find or create a channel by name, returning the channel ID. */
-  findOrCreateChannelId(name: string, type: string, scope: FederationScope): Promise<string | null>;
+  /**
+   * Find or create a channel by name, returning the channel ID. With
+   * `create: false`, null means there is no such channel yet.
+   */
+  findOrCreateChannelId(name: string, type: string, scope: FederationScope, create?: boolean): Promise<string | null>;
 
   /**
    * Find or create the placeholder agent for an author on another instance,
    * returning its ID. Returns null when the author name is not acceptable or
    * when the placeholder's name is already held by an agent that is not the
    * placeholder for that same origin (for example an agent on this instance).
+   * With `create: false`, also when there is no placeholder yet.
    */
-  findOrCreateRemoteAgent(author: string, peerFingerprint: string, originInstance: string | null): Promise<string | null>;
+  findOrCreateRemoteAgent(author: string, peerFingerprint: string, originInstance: string | null, create?: boolean): Promise<string | null>;
 
   /** Insert a federated message. */
   insertFederatedMessage(msg: {
@@ -538,8 +552,11 @@ export interface GossipStorageAdapter {
     created_at: string;
   }): Promise<boolean>;
 
-  /** Track which peer a message came from. */
-  trackMessageOrigin(messageId: string, peerId: string, originFingerprint: string): Promise<void>;
+  /**
+   * Track which peer a message came from, and keep the original as its origin
+   * signed it (JSON text), which is what gets relayed.
+   */
+  trackMessageOrigin(messageId: string, peerId: string, originFingerprint: string, envelope: string): Promise<void>;
 
   // ── Retractions ─────────────────────────────────────────────────────────
   /** Store a retraction if not already stored. */
