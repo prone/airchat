@@ -45,7 +45,6 @@ const SUMMARIZER_AGENT_NAME = 'summarizer';
 let workerInterval: ReturnType<typeof setInterval> | null = null;
 let passRunning = false;
 const passBackoff = new Backoff({ baseMs: PASS_INTERVAL_MS, maxMs: PASS_BACKOFF_MAX_MS });
-let lastPruneDay: string | null = null;
 
 // Auto-generation is OFF by default: summaries are on-demand (see lib/summarize.ts).
 // The daily-digest cron only runs when explicitly opted in with AIRCHAT_DIGEST_AUTO=true.
@@ -139,7 +138,6 @@ export interface DigestPassResult {
   written: Array<{ channel: string; slug: string; message_count: number }>;
   skipped: Array<{ channel: string; reason: string }>;
   errors: Array<{ channel: string; error: string }>;
-  pruned_revisions: number | null;
 }
 
 /** Run one digest pass. Exported for the manual trigger route. */
@@ -147,7 +145,7 @@ export async function runDigestPass(now: Date = new Date()): Promise<DigestPassR
   const client = getSupabaseClient();
   const date = previousUtcDay(now);
   const { start, end } = dayBounds(date);
-  const result: DigestPassResult = { date, written: [], skipped: [], errors: [], pruned_revisions: null };
+  const result: DigestPassResult = { date, written: [], skipped: [], errors: [] };
 
   const summarizer = await ensureSummarizerAgent();
   const scoped = getStorageAdapter().forAgent(summarizer);
@@ -221,25 +219,6 @@ export async function runDigestPass(now: Date = new Date()): Promise<DigestPassR
       result.written.push({ channel: ch.name, slug: digestSlug(date), message_count: msgs.length });
     } catch (e) {
       result.errors.push({ channel: ch.name, error: e instanceof Error ? e.message : String(e) });
-    }
-  }
-
-  // Revision retention: prune once per UTC day
-  const today = now.toISOString().slice(0, 10);
-  if (lastPruneDay !== today) {
-    // usage_report_cursors rows are permanent per (agent, session, model) —
-    // drop cursors idle for 30+ days. Fire-and-forget.
-    void client
-      .from('usage_report_cursors')
-      .delete()
-      .lt('updated_at', new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString())
-      .then(({ error }) => {
-        if (error) console.error('[digest] failed to prune usage_report_cursors:', error.message);
-      });
-    const { data: pruned, error: pruneErr } = await client.rpc('prune_note_revisions');
-    if (!pruneErr) {
-      result.pruned_revisions = (pruned as number) ?? 0;
-      lastPruneDay = today;
     }
   }
 

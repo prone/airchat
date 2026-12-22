@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
 
-# The job only reads the repository.
+# The jobs only read the repository.
 permissions:
   contents: read
 
@@ -25,7 +25,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Check RLS on all tables
+      - name: Check RLS and grants on all tables
         run: bash scripts/check-rls.sh
 
       # Fails the PR if package-lock.json moves any dependency to an older
@@ -58,3 +58,33 @@ jobs:
       # reads ~/.airchat credentials and talks to a live AirChat server, and a
       # GitHub runner has neither. ./scripts/deploy.sh runs it against the
       # deployed server.
+
+  # Applies every migration to an empty database that has a new Supabase
+  # project's defaults, then checks what each role can do.
+  migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # The same major version as [db] in supabase/config.toml.
+        image: public.ecr.aws/supabase/postgres:17.6.1.095
+        env:
+          # A throwaway database that exists only for this job.
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Apply all migrations to an empty database
+        run: bash scripts/check-migrations.sh
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGUSER: postgres
+          PGPASSWORD: ci-only
+          PGDATABASE: postgres

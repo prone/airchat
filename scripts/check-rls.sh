@@ -1,38 +1,45 @@
 #!/bin/bash
-# Verify every CREATE TABLE in migrations has a corresponding ENABLE ROW LEVEL SECURITY.
-# Run in CI to prevent deploying tables without RLS.
+# Verify that every table created in the migrations
+#   1. has ENABLE ROW LEVEL SECURITY, and
+#   2. is named in a GRANT to service_role.
+# Run in CI. Without (1) a table is open to anyone the grants let in; without
+# (2) the API cannot use it on a new Supabase project, where nothing is granted
+# by default. "GRANT ... ON ALL TABLES" does not count: it covers only the
+# tables that exist at that moment.
+#
+# Usage: check-rls.sh [migrations directory]
 set -euo pipefail
 
-MIGRATIONS_DIR="supabase/migrations"
+MIGRATIONS_DIR="${1:-supabase/migrations}"
 
-# Extract all table names from CREATE TABLE statements
-tables=$(grep -rh 'CREATE TABLE' "$MIGRATIONS_DIR" \
-  | sed 's/CREATE TABLE IF NOT EXISTS //' \
-  | sed 's/CREATE TABLE //' \
-  | awk '{print $1}' \
-  | sed 's/($//' \
-  | sort -u)
+cat "$MIGRATIONS_DIR"/*.sql | perl -0777 -e '
+  my $sql = <STDIN>;
+  $sql =~ s{/\*.*?\*/}{ }gs;
+  $sql =~ s/--[^\n]*//g;
 
-# Extract all tables with RLS enabled
-rls_tables=$(grep -rh 'ENABLE ROW LEVEL SECURITY' "$MIGRATIONS_DIR" \
-  | sed 's/ALTER TABLE //' \
-  | sed 's/ ENABLE ROW LEVEL SECURITY.*//' \
-  | sort -u)
+  my $name = qr/(?:"?public"?\s*\.\s*)?"?([a-z_][a-z0-9_]*)"?/i;
+  my (%tables, %rls, %granted);
 
-missing=0
-for table in $tables; do
-  if ! echo "$rls_tables" | grep -qx "$table"; then
-    echo "FAIL: Table $table has no ENABLE ROW LEVEL SECURITY"
-    missing=$((missing + 1))
-  fi
-done
+  $tables{lc $1} = 1 while $sql =~ /\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?$name\s*\(/gi;
+  $rls{lc $1} = 1
+    while $sql =~ /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?$name\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi;
 
-total=$(echo "$tables" | wc -l | tr -d ' ')
+  while ($sql =~ /\bGRANT\s+([^;]*?)\s+ON\s+(?:TABLE\s+)?([^;]*?)\s+TO\s+([^;]*);/gi) {
+    my ($objects, $roles) = ($2, $3);
+    next if $objects =~ /^(?:ALL|FUNCTION|SCHEMA|SEQUENCE|TYPE|DATABASE)\b/i;
+    next unless $roles =~ /\bservice_role\b/i;
+    for my $object (split /,/, $objects) {
+      $granted{lc $1} = 1 if $object =~ /^\s*$name\s*$/;
+    }
+  }
 
-if [ "$missing" -gt 0 ]; then
-  echo ""
-  echo "$missing of $total table(s) missing RLS"
-  exit 1
-fi
-
-echo "OK: All $total tables have RLS enabled"
+  my @tables = sort keys %tables;
+  die "FAIL: found no CREATE TABLE statements\n" unless @tables;
+  my $failed = 0;
+  for my $table (@tables) {
+    if (!$rls{$table})     { print "FAIL: Table $table has no ENABLE ROW LEVEL SECURITY\n"; $failed++ }
+    if (!$granted{$table}) { print "FAIL: Table $table has no GRANT to service_role\n"; $failed++ }
+  }
+  exit 1 if $failed;
+  print "OK: All ", scalar(@tables), " tables have RLS enabled and a GRANT to service_role\n";
+'
