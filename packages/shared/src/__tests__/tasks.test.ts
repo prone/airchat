@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { validateTaskInput, checkTransition, checkClaimEligibility, isTaskChannelAllowed, MAX_CONCURRENT_CLAIMS, type Task } from '../tasks.js';
+import { validateTaskInput, checkTransition, checkClaimEligibility, isPlainTitle, isTaskChannelAllowed, MAX_CONCURRENT_CLAIMS, type Task } from '../tasks.js';
 import { fleetAgent } from '../demo-fleet.js';
 
 // The canonical scenario from docs/scenarios.md: the coder posts an
@@ -56,6 +56,18 @@ describe('validateTaskInput', () => {
       expect(result.error).toMatch(/one line/);
     }
     expect(validateTaskInput({ title: 'Café — fix ✓ (v2)' }).ok).toBe(true);
+  });
+
+  it('refuses characters nobody can see, but not an emoji made of several', () => {
+    for (const ch of ['\u200b', '\u200c', '\u200d', '\u200e', '\u2060', '\ufeff', '\u00ad', '\u3164', '\u{e0041}']) {
+      const result = validateTaskInput({ title: `De${ch}ploy` });
+      expect(result.ok, JSON.stringify(ch)).toBe(false);
+      expect(result.error).toMatch(/invisible/);
+    }
+    expect(isPlainTitle('Ask \u{1f469}\u{1f3fd}\u200d\u{1f4bb} about \u2764\ufe0f\u200d\u{1f525}')).toBe(true);
+    // A joiner that joins nothing is still hidden text.
+    expect(isPlainTitle('\u{1f469}\u200d\u200d\u{1f4bb}')).toBe(false);
+    expect(isPlainTitle('\u{1f469}\u200d')).toBe(false);
   });
 
   it('untagged tasks are valid (any agent may claim)', () => {
