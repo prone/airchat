@@ -25,10 +25,14 @@ function harness(key: string) {
 }
 
 let home: string;
+const realClaudeDir = process.env.CLAUDE_CONFIG_DIR;
 beforeEach(() => {
+  delete process.env.CLAUDE_CONFIG_DIR;
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'airchat-harness-'));
 });
 afterEach(() => {
+  if (realClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = realClaudeDir;
   fs.rmSync(home, { recursive: true, force: true });
 });
 
@@ -230,7 +234,7 @@ describe('addWakeHooks', () => {
   it('adds the waiter in the background and the gate before every tool', async () => {
     const { addWakeHooks } = await import('../harnesses.js');
     const settings: any = {};
-    expect(addWakeHooks(settings, commands)).toEqual(['SessionStart', 'Stop', 'PreToolUse', 'PostToolUse']);
+    expect(addWakeHooks(settings, commands)).toEqual(['SessionStart', 'Stop', 'PreToolUse', 'PostToolUse', 'SubagentStop']);
     for (const event of ['SessionStart', 'Stop']) {
       expect(settings.hooks[event][0].hooks[0]).toMatchObject({ type: 'command', command: commands.wait, asyncRewake: true });
       expect(settings.hooks[event][0].hooks[0].timeout).toBeGreaterThan(12 * 60 * 60);
@@ -357,5 +361,25 @@ describe('binaryExists', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('files that are not what they should be', () => {
+  it.each(['null', '[]', '"x"', '{"mcpServers": []}'])('a config of %s is left alone, with the entry to add by hand', (text) => {
+    const file = path.join(home, '.cursor', 'mcp.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    const res = harness('cursor').registerMcp(launch, home);
+    expect(res.ok).toBe(false);
+    expect(res.manualSnippet).toContain('airchat');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
+  });
+
+  it('a note that mentions "## AirChat" does not pass for the instructions', () => {
+    const file = path.join(home, 'CLAUDE.md');
+    fs.writeFileSync(file, '## AirChat notes\n');
+    installInstructions(file, '# AirChat\n\nUse it.\n');
+    expect(fs.readFileSync(file, 'utf-8')).toBe('## AirChat notes\n\n# AirChat\n\nUse it.\n');
+    expect(fs.readFileSync(`${file}.airchat-bak`, 'utf-8')).toBe('## AirChat notes\n');
   });
 });

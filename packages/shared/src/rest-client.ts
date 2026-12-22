@@ -34,6 +34,7 @@ import type {
 // Used by the MCP server, the CLI and the setup wizard.
 export { deriveAgentName } from './agent-name.js';
 export { AgentKeyStore, labelKeyFiles, serverOrigin } from './agent-key-store.js';
+export { warnIfPlaintextPublicUrl } from './insecure-url.js';
 export {
   checkServerHealth, describeHealth, signInAdvice, type ServerHealth, type HealthCheckLine,
 } from './server-health.js';

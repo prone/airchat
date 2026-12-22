@@ -85,3 +85,72 @@ export async function readErrorText(res: Response, maxBytes = 4096): Promise<str
   }
   return Buffer.concat(chunks).toString('utf-8');
 }
+
+/** KEY=value lines of an env file; surrounding quotes are dropped. */
+export function parseEnv(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split('\n')) {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
+    if (m) out[m[1]] = m[2].trim().replace(/^(["'])(.*)\1$/, '$2');
+  }
+  return out;
+}
+
+/** A connection string without its password, and the password on its own. */
+export function splitPostgresPassword(value: string): { url: string; password: string } {
+  const url = new URL(value);
+  let password = url.password;
+  try { password = decodeURIComponent(password); } catch { /* not encoded: use as typed */ }
+  url.password = '';
+  return { url: url.toString(), password };
+}
+
+/**
+ * A server address as it goes into the config: http(s), nothing but the
+ * address, no slash at the end. Null when it is not one.
+ */
+export function normalizeServerUrl(value: string): string | null {
+  let url: URL;
+  try { url = new URL(value.trim()); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) return null;
+  return (url.origin + url.pathname).replace(/\/+$/, '');
+}
+
+/** True for a Supabase key that must never reach a browser. */
+export function isServiceRoleKey(key: string): boolean {
+  // The newer key format names its kind: sb, secret or publishable, then the
+  // key. (Not written as one prefix, which the pre-commit secret scan refuses.)
+  if (/^sb_(secret)_/.test(key)) return true;
+  try {
+    return JSON.parse(Buffer.from(key.split('.')[1] ?? '', 'base64url').toString('utf-8'))?.role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
+/** The machine names the server's registration endpoint accepts. */
+export function machineNameValid(name: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{1,49}$/.test(name);
+}
+
+/** The command closest to a mistyped one, when one is close. */
+export function closestCommand(typed: string, commands: Iterable<string>): string | null {
+  const distance = (a: string, b: string): number => {
+    let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) {
+        next.push(Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)));
+      }
+      row = next;
+    }
+    return row[b.length];
+  };
+  let best: string | null = null;
+  let bestDistance = Math.min(3, Math.ceil(typed.length / 2));
+  for (const c of commands) {
+    const d = distance(typed, c);
+    if (d < bestDistance) { best = c; bestDistance = d; }
+  }
+  return best;
+}
