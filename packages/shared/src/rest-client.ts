@@ -505,6 +505,7 @@ export class AirChatRestClient {
     contentType?: string,
     encoding?: 'base64' | 'utf-8',
     postMessage?: boolean,
+    targetAgent?: string,
   ): Promise<unknown> {
     // PUT /api/files is the agent upload path. /api/upload is the dashboard's
     // (browser session + admin + multipart) and 401s agent keys — this method
@@ -516,6 +517,7 @@ export class AirChatRestClient {
       content_type: contentType ?? 'application/octet-stream',
       encoding: encoding ?? 'utf-8',
       post_message: postMessage !== false,
+      ...(targetAgent ? { target_agent: targetAgent } : {}),
     });
   }
 

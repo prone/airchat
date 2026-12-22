@@ -55,6 +55,8 @@ export interface MentionWithContext {
    * can be trusted, else null. See trustedMessageSource.
    */
   author_source: string | null;
+  /** With a source of 'slack': the Slack user who wrote it. See trustedSlackUser. */
+  author_slack_user?: string | null;
   content: string;
   created_at: string;
   is_read: boolean;
@@ -200,9 +202,11 @@ export interface StorageAdapter {
   /**
    * Release tasks stuck in `claimed` past the cutoff back to `open` — the
    * worker that claimed them died mid-inference or never completed. Returns
-   * the released tasks so the caller can announce them.
+   * the released tasks so the caller can announce them. A task whose `status`
+   * comes back as 'done' was not reopened: it has failed too often, and its
+   * result says so.
    */
-  releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string }>>;
+  releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string; status: TaskStatus }>>;
 
   /** Open tasks created inside [fromIso, toIso) — the janitor's warn window. */
   listOpenTasksCreatedBetween(fromIso: string, toIso: string): Promise<Task[]>;
@@ -441,6 +445,13 @@ export interface GossipRetraction {
   signature: string | null;
 }
 
+export interface GossipOutboundPage {
+  messages: Record<string, unknown>[];
+  retractions: GossipRetraction[];
+  next_cursor: string;
+  has_more: boolean;
+}
+
 export interface QuarantinedMessage {
   id: string;
   content: string;
@@ -493,30 +504,37 @@ export interface GossipStorageAdapter {
   }): Promise<void>;
 
   // ── Sync Queries ────────────────────────────────────────────────────────
-  /** Get federated messages since timestamp for a peer's scope. */
-  getFederatedMessages(opts: {
+  /**
+   * One page of what a peer may have, in the order it arrived on this
+   * instance, with the cursor for the next page. Rows with `envelope` are
+   * relayed: it holds the original as its origin signed it.
+   */
+  getOutboundPage(opts: {
     since: string;
     limit: number;
     scopeFilter: string[];
-  }): Promise<Record<string, unknown>[]>;
-
-  /** Get retractions since timestamp. */
-  getRetractionsSince(since: string, limit: number): Promise<GossipRetraction[]>;
+    peerId: string;
+    peerFingerprint: string;
+  }): Promise<GossipOutboundPage>;
 
   // ── Inbound Message Processing ──────────────────────────────────────────
   /** Check if a message exists by ID (for dedup). */
   messageExists(id: string): Promise<boolean>;
 
-  /** Find or create a channel by name, returning the channel ID. */
-  findOrCreateChannelId(name: string, type: string, scope: FederationScope): Promise<string | null>;
+  /**
+   * Find or create a channel by name, returning the channel ID. With
+   * `create: false`, null means there is no such channel yet.
+   */
+  findOrCreateChannelId(name: string, type: string, scope: FederationScope, create?: boolean): Promise<string | null>;
 
   /**
    * Find or create the placeholder agent for an author on another instance,
    * returning its ID. Returns null when the author name is not acceptable or
    * when the placeholder's name is already held by an agent that is not the
    * placeholder for that same origin (for example an agent on this instance).
+   * With `create: false`, also when there is no placeholder yet.
    */
-  findOrCreateRemoteAgent(author: string, peerFingerprint: string, originInstance: string | null): Promise<string | null>;
+  findOrCreateRemoteAgent(author: string, peerFingerprint: string, originInstance: string | null, create?: boolean): Promise<string | null>;
 
   /** Insert a federated message. */
   insertFederatedMessage(msg: {
@@ -534,8 +552,11 @@ export interface GossipStorageAdapter {
     created_at: string;
   }): Promise<boolean>;
 
-  /** Track which peer a message came from. */
-  trackMessageOrigin(messageId: string, peerId: string, originFingerprint: string): Promise<void>;
+  /**
+   * Track which peer a message came from, and keep the original as its origin
+   * signed it (JSON text), which is what gets relayed.
+   */
+  trackMessageOrigin(messageId: string, peerId: string, originFingerprint: string, envelope: string): Promise<void>;
 
   // ── Retractions ─────────────────────────────────────────────────────────
   /** Store a retraction if not already stored. */

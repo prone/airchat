@@ -288,6 +288,7 @@ describe('getWork', () => {
       author_name: 'alice',
       author_project: 'airchat',
       author_source: 'claude.ai',
+      author_slack_user: null,
       content: '@me hi',
       created_at: '2026-01-01T00:00:00+00:00',
       is_read: false,

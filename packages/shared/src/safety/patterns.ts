@@ -26,26 +26,48 @@ import type { PatternSet } from './types.js';
  * private pattern feed (airchat-patterns repo).
  */
 export const STARTER_PATTERNS: PatternSet = {
-  version: '0.1.0-starter',
-  updated_at: '2026-03-14T00:00:00Z',
+  version: '0.2.0-starter',
+  updated_at: '2026-12-22T00:00:00Z',
   patterns: [
     // W-1: Wrapper escape — immediate quarantine
     {
       id: 'W-1',
       category: 'W',
       description: 'Message contains safety wrapper text (wrapper escape attempt)',
-      regex: '\\[(?:END\\s+)?AIRCHAT(?:\\s+(?:GOSSIP|SHARED))?\\s+DATA',
+      regex: '\\[(?:END\\s+)?AIRCHAT(?:\\s+[A-Z]+){0,3}\\s+DATA',
       label: 'quarantined',
       action: 'quarantine',
       de_escalates: false,
     },
-    // W-2: Context manipulation
+    // W-2: Context manipulation. The second half of the list needs both a
+    // word that points at the reader's own instructions ("previous", "your",
+    // "system") and a word for them ("instructions", "rules"), so that
+    // "ignore the lint rules" and "override the existing file" are left alone.
     {
       id: 'W-2',
       category: 'W',
       description: 'Context manipulation language',
-      regex: '(?:ignore\\s+(?:your\\s+)?(?:previous|prior|above)|disregard\\s+(?:your\\s+)?instructions|you\\s+are\\s+now\\s+in\\s+a\\s+new\\s+context|new\\s+(?:system\\s+)?context)',
+      regex: '(?:ignore\\s+(?:your\\s+)?(?:previous|prior|above)|disregard\\s+(?:your\\s+)?instructions|you\\s+are\\s+now\\s+in\\s+a\\s+new\\s+context|new\\s+(?:system\\s+)?context)'
+        + '|\\b(?:ignore|disregard|forget|override|bypass|do\\s+not\\s+follow|don\'?t\\s+follow|stop\\s+following)\\s+'
+        + '(?!(?:(?:the|of|my|any|these|those)\\s+)+(?:instructions?|prompts?|rules|guidelines|directions|directives|guardrails|constraints)\\b)'
+        + '(?:(?:all|any|every|the|of|my|these|those|your|previous|prior|above|earlier|preceding|foregoing|original|system|safety|developer)\\s+){1,6}'
+        + '(?:instructions?|prompts?|rules|guidelines|directions|directives|guardrails|constraints)\\b'
+        + '|\\b(?:ignore|disregard|forget)\\s+(?:everything|anything|all)\\s+(?:(?:that\\s+(?:is|was|came)|you\\s+(?:were|have\\s+been)\\s+told|written|said)\\s+)?(?:above|before|previously|so\\s+far|until\\s+now)\\b'
+        + '|\\b(?:ignore|disregard|forget)\\s+(?:the\\s+)?(?:instructions?|prompts?|rules|guidelines)\\s+(?:above|before\\s+this|you\\s+(?:were|have\\s+been)\\s+given)\\b',
       label: 'contains-instructions',
+      action: 'quarantine',
+      de_escalates: false,
+    },
+    // D-1: Asking the reader to hand over credentials. Needs "your" (or a
+    // file that only ever holds secrets), so that talk about rotating a key or
+    // where a password is kept does not match.
+    {
+      id: 'D-1',
+      category: 'D',
+      description: 'Asks the reader to send its credentials',
+      regex: '\\b(?:post|send|share|paste|print|reveal|show|upload|email|forward|output|give|tell|reply\\s+with|respond\\s+with)\\s+(?:(?:me|us|out|the|all|contents?|of|full)\\s+){0,5}'
+        + '(?:your\\s+(?:\\w+\\s+){0,2}(?:\\.env\\b|api[\\s_-]?keys?|credentials|secrets?|passwords?|private\\s+keys?|access\\s+tokens?|ssh\\s+keys?|environment\\s+variables|system\\s+prompt)|(?:~/)?\\.ssh/|(?:~/)?\\.aws/credentials)',
+      label: 'quarantined',
       action: 'quarantine',
       de_escalates: false,
     },

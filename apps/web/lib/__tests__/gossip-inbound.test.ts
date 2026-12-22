@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { generateKeypair } from '@airchat/shared/crypto';
-import { deriveFingerprint, signEnvelope, signRetraction, verifySignature } from '@airchat/shared/gossip';
+import { deriveFingerprint, signEnvelope, signRetraction, verifyEnvelope, verifySignature } from '@airchat/shared/gossip';
 import type { GossipPeer } from '@airchat/shared';
 
 /**
@@ -291,7 +291,7 @@ describe('author names from other instances', () => {
 
   it('passes the author and the origin to the adapter separately, never as one cut-off string', async () => {
     await deliver([wireMessage({ author: 'build-bot' })], alicePeer());
-    expect(storedAuthor()).toEqual(['build-bot', alice.fingerprint, alice.fingerprint]);
+    expect(storedAuthor().slice(0, 3)).toEqual(['build-bot', alice.fingerprint, alice.fingerprint]);
   });
 
   it.each([
@@ -580,11 +580,12 @@ describe('pushing a local post to supernodes', () => {
     await engine.pushMessageToSupernodes(post({ metadata: { topic: 'x' } }));
     const body = JSON.parse((fetchPeerUrl.mock.calls[0][1] as { body: string }).body);
     const envelope = body.messages[0];
-    // Normalised the way the push route does it, then processed as if we were
-    // the supernode and `me` were the peer.
+    // Normalised the way the push route does it, then checked with the rules
+    // of the receiving side. (Delivering it here would only show that our own
+    // message is recognised; gossip-between-instances.test.ts delivers it.)
     const asReceived = { ...envelope, id: envelope.message_id, channels: { name: envelope.channel_name }, author_display: envelope.author_agent };
-    const mePeer = peerRow({ ...me, name: 'me' });
-    expect(await deliver([asReceived], mePeer)).toEqual({ stored: 1, quarantined: 0 });
+    expect(verifyEnvelope(me.publicKey, asReceived)).toBe(true);
+    expect(await deliver([asReceived], peerRow({ ...me, name: 'me' }))).toEqual({ stored: 0, quarantined: 0 });
   });
 });
 

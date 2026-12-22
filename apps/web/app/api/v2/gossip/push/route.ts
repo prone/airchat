@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
-import { processInboundMessages } from '@/lib/gossip-sync';
+import { processInboundMessages, recordPushOutcome } from '@/lib/gossip-sync';
 import { authenticatePeerRequest } from '@/lib/gossip-auth';
 import { sanitizeForLog } from '@/lib/sanitize';
 
@@ -54,6 +54,8 @@ export async function POST(request: NextRequest) {
   });
 
   const { stored, quarantined } = await processInboundMessages(messages, peer, gossip);
+
+  await recordPushOutcome(peer, stored, quarantined, gossip);
 
   if (stored > 0 || quarantined > 0) {
     console.log(`[gossip] Push from ${sanitizeForLog(peer.display_name || peer.fingerprint)}: ${stored} stored, ${quarantined} quarantined`);

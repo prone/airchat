@@ -37,8 +37,9 @@ const gossip = {
     id: 'cfg', public_key: me.publicKey, fingerprint: myFp, display_name: null, domain: null,
     gossip_enabled: state.gossipEnabled,
   })),
-  getFederatedMessages: vi.fn(async (_opts: { scopeFilter: string[] }) => state.federated),
-  getRetractionsSince: vi.fn(async () => []),
+  getOutboundPage: vi.fn(async (_opts: { scopeFilter: string[] }) => ({
+    messages: state.federated, retractions: [], next_cursor: '2026-01-02T03:04:05.678901+00:00', has_more: false,
+  })),
 };
 
 vi.mock('@/lib/api-v2-auth', () => ({ getGossipAdapter: () => gossip }));
@@ -56,6 +57,7 @@ const flagged = new Set<string>();
 vi.mock('@/lib/gossip-sync', () => ({
   processInboundMessages: (...args: unknown[]) => processInboundMessages(...args),
   triggerSyncFromPeer: (...args: unknown[]) => triggerSyncFromPeer(...args),
+  recordPushOutcome: async () => {},
   getPrivateKey: async () => me.privateKey,
   classifyOutbound: (content: string) => ({ labels: flagged.has(content) ? ['quarantined'] : ['clean'], quarantined: flagged.has(content) }),
 }));
@@ -311,7 +313,7 @@ describe('who is allowed at all', () => {
 });
 
 describe('what /sync hands out is decided by our record of the peer', () => {
-  const scopeAsked = () => gossip.getFederatedMessages.mock.calls[0][0].scopeFilter;
+  const scopeAsked = () => gossip.getOutboundPage.mock.calls[0][0].scopeFilter;
   const withScope = (scope: string) => `${SYNC_URL}&scope=${scope}`;
 
   it('gives a global-scope peer gossip-* only', async () => {
@@ -324,7 +326,7 @@ describe('what /sync hands out is decided by our record of the peer', () => {
     const url = withScope('peers');
     const res = await getSync(signed('GET', url), url);
     expect(res.status).toBe(403);
-    expect(gossip.getFederatedMessages).not.toHaveBeenCalled();
+    expect(gossip.getOutboundPage).not.toHaveBeenCalled();
   });
 
   it('gives a peers-scope peer shared-* by default', async () => {

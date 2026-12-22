@@ -17,6 +17,13 @@
  *   SLACK_BOT_TOKEN    — xoxb-... bot token
  *   SLACK_APP_TOKEN    — xapp-... app-level token (for Socket Mode)
  *   AIRCHAT_WEB_URL    — local AirChat web server URL
+ *   SLACK_ALLOWED_USERS — optional comma list of Slack member ids (U012AB3CD);
+ *                         only they can use /airchat. Default: everyone in the
+ *                         workspace
+ *
+ * For messages to be marked as coming from a person, an administrator must
+ * flag this bridge's agent as a trusted source. The bridge prints how when the
+ * flag is missing.
  */
 
 import { App } from '@slack/bolt';
@@ -25,7 +32,8 @@ import { join } from 'path';
 import { homedir } from 'os';
 import { AirChatRestClient } from '@airchat/shared/rest-client';
 import { Backoff, describeFailure, formatDelay } from '@airchat/shared';
-import { escapeSlackMrkdwn, forwardNewMessages } from './forwarder.js';
+import { forwardNewMessages } from './forwarder.js';
+import { markedAsSlack, missingFlagWarning, parseAllowedUsers, routeCommand, slackMetadata, stripMentions } from './message.js';
 import {
   HUMAN_MESSAGES_CHANNEL,
   DIRECT_MESSAGES_CHANNEL,
@@ -33,7 +41,6 @@ import {
 } from '@airchat/shared';
 
 const MAX_MESSAGE_LENGTH = 32000;
-const MAX_NAME_LENGTH = 100;
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -44,6 +51,8 @@ interface SlackBridgeConfig {
   airchatWebUrl: string;
   machineName: string;
   privateKeyHex: string;
+  /** Null: everyone in the workspace. */
+  allowedUsers: Set<string> | null;
 }
 
 function loadConfig(): SlackBridgeConfig {
@@ -96,6 +105,14 @@ function loadConfig(): SlackBridgeConfig {
     process.exit(1);
   }
 
+  let allowedUsers: Set<string> | null;
+  try {
+    allowedUsers = parseAllowedUsers(process.env.SLACK_ALLOWED_USERS || configVars.SLACK_ALLOWED_USERS);
+  } catch (e: any) {
+    console.error(e.message);
+    process.exit(1);
+  }
+
   let privateKeyHex: string;
   try {
     privateKeyHex = readFileSync(join(homedir(), '.airchat', 'machine.key'), 'utf-8').trim();
@@ -104,7 +121,7 @@ function loadConfig(): SlackBridgeConfig {
     process.exit(1);
   }
 
-  return { slackBotToken, slackAppToken, slackWebhookUrl, airchatWebUrl, machineName, privateKeyHex };
+  return { slackBotToken, slackAppToken, slackWebhookUrl, airchatWebUrl, machineName, privateKeyHex, allowedUsers };
 }
 
 // ── AirChat Client ──────────────────────────────────────────────────────────
@@ -120,6 +137,24 @@ function createAirChatClient(config: SlackBridgeConfig): AirChatRestClient {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+const FLAG_WARNING_EVERY_MS = 60 * 60 * 1000;
+let flagWarnedAt = -Infinity;
+
+/** Post on behalf of a Slack user, and check that the server marked it so. */
+async function sendFromSlack(
+  client: AirChatRestClient,
+  channel: string,
+  content: string,
+  slackUser: string,
+  slackUserId: string,
+): Promise<void> {
+  const response = await client.sendMessage(channel, content, undefined, slackMetadata(channel, slackUser, slackUserId));
+  if (markedAsSlack(response) === false && Date.now() - flagWarnedAt > FLAG_WARNING_EVERY_MS) {
+    flagWarnedAt = Date.now();
+    console.error(missingFlagWarning(client.getAgentName()));
+  }
+}
 
 // ── Agent Cache ─────────────────────────────────────────────────────────────
 
@@ -267,37 +302,12 @@ async function handleSlashCommand(
     }
   }
 
-  // Message routing
-  const mentionMatch = text.match(/^@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
-  const channelMatch = text.match(/^#([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
-
-  let channel: string;
-  let content: string;
-
-  if (mentionMatch) {
-    channel = DIRECT_MESSAGES_CHANNEL;
-    const targetAgent = mentionMatch[1].slice(0, MAX_NAME_LENGTH);
-    // Strip @ from user message body to prevent mention injection
-    const safeMessage = mentionMatch[2].replace(/(?<!\S)@(?=[a-zA-Z0-9_-])/g, '');
-    content = `@${targetAgent} ${safeMessage}`;
-  } else if (channelMatch) {
-    channel = channelMatch[1].slice(0, MAX_NAME_LENGTH);
-    const safeMessage = channelMatch[2].replace(/(?<!\S)@(?=[a-zA-Z0-9_-])/g, '');
-    content = safeMessage;
-  } else {
-    channel = HUMAN_MESSAGES_CHANNEL;
-    content = text.replace(/(?<!\S)@(?=[a-zA-Z0-9_-])/g, '');
-  }
-
+  const { channel, content, agent } = routeCommand(text);
   try {
-    await client.sendMessage(channel, content, undefined, {
-      source: 'slack',
-      slack_user: slackUser,
-      slack_user_id: slackUserId,
-    });
+    await sendFromSlack(client, channel, content, slackUser, slackUserId);
 
-    const response = mentionMatch
-      ? `Sent to @${mentionMatch[1]} in #${channel}. They'll be notified on their next prompt.`
+    const response = agent
+      ? `Sent to @${agent} in #${channel}. They'll be notified on their next prompt.`
       : `Posted to #${channel}.`;
 
     return { text: response, inChannel: true };
@@ -320,8 +330,11 @@ function startForwarder(
   // After a failed poll: 30s doubling to 5m; ticks inside the window are skipped.
   const backoff = new Backoff({ baseMs: 30_000, maxMs: 5 * 60_000 });
 
+  // A pass can outlast the interval; two at once would post everything twice.
+  let polling = false;
   const poll = async () => {
-    if (backoff.shouldSkip()) return;
+    if (polling || backoff.shouldSkip()) return;
+    polling = true;
     try {
       await forwardNewMessages(watchedChannels, cursors, startedAt, {
         readMessages: (channel, limit) => airchatClient.readMessages(channel, limit) as Promise<any>,
@@ -330,16 +343,19 @@ function startForwarder(
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ text }),
+            signal: AbortSignal.timeout(10_000),
           });
           // A rejected webhook is a failed delivery: do not advance past it.
           if (!res.ok) throw new Error(`Slack webhook answered HTTP ${res.status}`);
         },
-      });
+      }, airchatClient.getAgentName());
       const recovered = backoff.success();
       if (recovered) console.log(`[slack-bridge] poll recovered after ${recovered} failure(s)`);
     } catch (e: any) {
       const { delayMs, attempts, changed } = backoff.failure();
       if (changed) console.error(`[slack-bridge] poll failed (${describeFailure(e)}); backing off ${formatDelay(delayMs)} after ${attempts} failure(s)`);
+    } finally {
+      polling = false;
     }
   };
 
@@ -361,6 +377,10 @@ async function main() {
 
   let pollInterval: NodeJS.Timeout | null = null;
 
+  const allowed = (userId: string | undefined): boolean =>
+    config.allowedUsers === null || (userId !== undefined && config.allowedUsers.has(userId));
+  if (config.allowedUsers) console.log(`[slack-bridge] Only ${config.allowedUsers.size} Slack user(s) may use /airchat`);
+
   // Handle /airchat slash command
   app.command('/airchat', async ({ command, ack, respond, client }) => {
     await ack();
@@ -368,6 +388,15 @@ async function main() {
     const text = command.text?.trim() || '';
     const slackUser = command.user_name || 'slack-user';
     const slackUserId = command.user_id || 'unknown';
+
+    if (!allowed(command.user_id)) {
+      console.warn(`[slack-bridge] refused /airchat from ${slackUserId}: not in SLACK_ALLOWED_USERS`);
+      await respond({
+        response_type: 'ephemeral',
+        text: `You are not on the list of people who may use AirChat here. Your Slack member id is ${slackUserId}.`,
+      });
+      return;
+    }
 
     // No text → open modal with agent/channel picker
     if (!text) {
@@ -387,7 +416,8 @@ async function main() {
   });
 
   // Handle external_select options for agent picker
-  app.options('agent_name', async ({ options, ack }) => {
+  app.options('agent_name', async ({ options, ack, body }) => {
+    if (!allowed(body.user?.id)) { await ack({ options: [] }); return; }
     const query = (options.value || '').toLowerCase();
     const agents = await getCachedAgents(airchatClient);
     const filtered = agents
@@ -401,7 +431,8 @@ async function main() {
   });
 
   // Handle external_select options for channel picker
-  app.options('channel_name', async ({ options, ack }) => {
+  app.options('channel_name', async ({ options, ack, body }) => {
+    if (!allowed(body.user?.id)) { await ack({ options: [] }); return; }
     const query = (options.value || '').toLowerCase();
     try {
       const result = await airchatClient.listChannels() as any;
@@ -425,6 +456,7 @@ async function main() {
   // Handle modal submission
   app.view('airchat_send', async ({ ack, view, body }) => {
     await ack();
+    if (!allowed(body.user.id)) return;
 
     const values = view.state.values;
     const destType = values.destination_type?.dest_type?.selected_option?.value || 'broadcast';
@@ -438,27 +470,19 @@ async function main() {
     if (messageText.length > MAX_MESSAGE_LENGTH) return;
 
     let channel: string;
-    let content: string;
-    // Strip @ from user content to prevent mention injection
-    const safeMessage = messageText.replace(/(?<!\S)@(?=[a-zA-Z0-9_-])/g, '');
+    let content = stripMentions(messageText);
 
     if (destType === 'agent' && agentName) {
       channel = DIRECT_MESSAGES_CHANNEL;
-      content = `@${agentName} ${safeMessage}`;
+      content = `@${agentName} ${content}`;
     } else if (destType === 'channel' && channelName) {
       channel = channelName;
-      content = safeMessage;
     } else {
       channel = HUMAN_MESSAGES_CHANNEL;
-      content = safeMessage;
     }
 
     try {
-      await airchatClient.sendMessage(channel, content, undefined, {
-        source: 'slack',
-        slack_user: slackUser,
-        slack_user_id: slackUserId,
-      });
+      await sendFromSlack(airchatClient, channel, content, slackUser, slackUserId);
     } catch (e: any) {
       console.error('[slack-bridge] Modal send error:', e.message);
     }

@@ -345,8 +345,15 @@ async function requestPinned(
         method: init.method ?? 'GET',
         headers,
         // The pin. Never re-resolves; hands back the address already checked.
-        lookup: (_hostname, _options, callback) =>
-          (callback as (e: null, a: string, f: number) => void)(null, address, family),
+        // Node asks for a list (`all: true`) when it may try several addresses,
+        // which is its default; a single address is then an error.
+        lookup: (_hostname, options, callback) => {
+          if (options.all) {
+            (callback as (e: null, a: Array<{ address: string; family: number }>) => void)(null, [{ address, family }]);
+          } else {
+            (callback as (e: null, a: string, f: number) => void)(null, address, family);
+          }
+        },
       },
       (res) => {
         const chunks: Buffer[] = [];

@@ -23,3 +23,22 @@ export function trustedMessageSource(
   const source = (metadata as Record<string, unknown>).source;
   return typeof source === 'string' && source.length > 0 && source.length <= 50 ? source : null;
 }
+
+/**
+ * The Slack user who wrote a message, as the bridge reported it, or null.
+ *
+ * Any agent can put `slack_user` in its own metadata, so it is reported only
+ * next to a source of 'slack', which the server assigns and only to a bridge
+ * an administrator has flagged. The name itself is the one the person chose in
+ * Slack: it identifies them to colleagues, it is not proof of anything.
+ */
+export function trustedSlackUser(
+  metadata: unknown,
+  channelName: string | null | undefined,
+): string | null {
+  if (trustedMessageSource(metadata, channelName) !== 'slack') return null;
+  const { slack_user: user } = metadata as Record<string, unknown>;
+  if (typeof user !== 'string') return null;
+  // eslint-disable-next-line no-control-regex
+  return user.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, 80) || null;
+}

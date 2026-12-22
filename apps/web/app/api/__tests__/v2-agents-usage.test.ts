@@ -92,7 +92,7 @@ describe('tokens_today comes from one aggregate', () => {
   it('keeps every field of the response', async () => {
     const [first] = await agents(await GET(req()));
     expect(Object.keys(first)).toEqual([
-      'name', 'active', 'last_seen_at', 'description', 'machine', 'card', 'plan',
+      'id', 'name', 'active', 'last_seen_at', 'description', 'machine', 'card', 'plan',
       'effective_rate_per_mtok', 'tokens_today',
     ]);
   });

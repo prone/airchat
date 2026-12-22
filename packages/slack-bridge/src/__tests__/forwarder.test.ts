@@ -89,4 +89,11 @@ describe('forwardNewMessages', () => {
     expect(t.posted[0].startsWith(':rotating_light: ')).toBe(true);
     expect(t.posted[0]).toContain('&lt;!channel&gt; &amp; this');
   });
+
+  it('does not echo its own messages when the server has not marked them', async () => {
+    const { posted, deps } = setup({ general: [m(1, 'typed in Slack', { author: 'nas-slack-bridge' }), m(2, 'from an agent')] });
+    await forwardNewMessages(['general'], new Map(), START, deps, 'nas-slack-bridge');
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toContain('from an agent');
+  });
 });

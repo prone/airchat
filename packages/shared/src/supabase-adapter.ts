@@ -11,7 +11,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Agent, Channel, ChannelDirectoryEntry, ChannelDirectoryPage, ChannelType, ConnectorToken, FederationScope, Message, Note, NoteBacklink, NoteRevision, SearchResult } from './types.js';
 import { extractWikiLinks, MAX_LINKS_PER_NOTE_WRITE, MODEL_INVENTORY_TYPE, modelInventoryOwner, type WikiLinkTarget } from './notes.js';
 import { DIRECT_MESSAGES_CHANNEL } from './constants.js';
-import { trustedMessageSource } from './message-source.js';
+import { trustedMessageSource, trustedSlackUser } from './message-source.js';
 import type { Task, TaskStatus } from './tasks.js';
 import type {
   AgentContext,
@@ -358,13 +358,15 @@ export class SupabaseStorageAdapter implements StorageAdapter {
     }
   }
 
-  async releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string }>> {
+  async releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string; status: TaskStatus }>> {
     const { data, error } = await this.client
       .from('tasks')
       .update({ status: 'open', claimed_by: null, claimed_at: null })
       .eq('status', 'claimed')
       .lt('claimed_at', cutoffIso)
-      .select('id, title, channel_id');
+      // The status as stored: the tasks_attempts trigger (migration 00048)
+      // closes a task instead of reopening it after its third claim.
+      .select('id, title, channel_id, status');
     if (error) throw new Error(`Failed to release stale claims: ${error.message}`);
     return data ?? [];
   }
@@ -1395,6 +1397,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       author_name: row.mentioning_agent?.name ?? 'unknown',
       author_project: row.messages?.metadata?.project ?? null,
       author_source: trustedMessageSource(row.messages?.metadata, row.channels.name),
+      author_slack_user: trustedSlackUser(row.messages?.metadata, row.channels.name),
       content: row.messages?.content ?? '',
       created_at: row.created_at,
       is_read: row.read,
@@ -1462,6 +1465,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         author_name: row.author_name ?? 'unknown',
         author_project: ((row.metadata?.project as string | null | undefined) ?? null),
         author_source: trustedMessageSource(row.metadata, row.channel_name),
+        author_slack_user: trustedSlackUser(row.metadata, row.channel_name),
         content: row.content ?? '',
         created_at: row.created_at,
         is_read: row.read,

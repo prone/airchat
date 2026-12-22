@@ -35,6 +35,8 @@ export interface Task {
   created_at: string;
   claimed_at: string | null;
   completed_at: string | null;
+  /** How many times it has been claimed. Absent before migration 00048. */
+  attempts?: number;
   /** Channel name joined onto listTasks rows (`channels:channel_id(name)`)
    *  so consumers can act in the task's channel without a membership-scoped
    *  channel lookup. Absent on rows fetched without the join. */
