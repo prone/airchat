@@ -12,8 +12,8 @@
 --    by registering again, which every client does by itself on a 401.
 --
 -- Safe to run more than once, and safe while older application code is still
--- running, with one exception: the "create agent" form on the dashboard's
--- Agents page inserted rows as the signed-in user, which is no longer allowed.
+-- running: the dashboard creates agents through the API, not as the signed-in
+-- user.
 --
 -- A new table needs its own GRANT in the migration that creates it.
 -- scripts/check-rls.sh fails without one.
