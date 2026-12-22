@@ -259,6 +259,15 @@ function buildChecks(): Check[] {
     expectedStatus: 400,
     auth: true,
   },
+  {
+    // `%252e` arrives at the route as `%2e`. The target is a storage path that
+    // does not exist, so a server without the check answers 404, not data.
+    name: 'GET /api/files rejects an encoded path',
+    method: 'GET',
+    path: '/api/files?path=smoke-test/%252e%252e/none.txt',
+    expectedStatus: 400,
+    auth: true,
+  },
   ];
 }
 

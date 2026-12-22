@@ -207,14 +207,15 @@ describe('files attached to direct messages are as private as the messages', () 
 
   it('is not fooled by path spellings of the DM folder', async () => {
     for (const path of ['./direct-messages/1-secret.txt', 'direct-messages//1-secret.txt']) {
-      expect((await GET(dmGet(path))).status).toBe(404);
+      expect((await GET(dmGet(path))).status).toBe(400);
     }
     expect(download).not.toHaveBeenCalled();
   });
 
   it('does not let an agent list the DM folder', async () => {
-    for (const folder of ['direct-messages', 'direct-messages/', './direct-messages']) {
-      expect((await POST(dmList(folder))).status).toBe(403);
+    expect((await POST(dmList('direct-messages'))).status).toBe(403);
+    for (const folder of ['direct-messages/', './direct-messages', '%64irect-messages', 'direct_messages', 'DIRECT-MESSAGES', '%']) {
+      expect((await POST(dmList(folder))).status, folder).toBe(400);
     }
     expect(list).not.toHaveBeenCalled();
   });

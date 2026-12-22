@@ -102,6 +102,7 @@ docker compose -f docker-compose.yml \
 curl https://mcp.example.com/.well-known/oauth-protected-resource/mcp
 curl -i -X POST https://mcp.example.com/mcp -d '{}'       # 401 + challenge
 curl -i https://mcp.example.com/api/v2/board              # must be 404
+curl --path-as-is -i https://mcp.example.com/_next/../api/v2/board  # must be 404
 ```
 
 Then add a custom connector in claude.ai with the URL
