@@ -58,7 +58,19 @@ export default async function ConsentPage({
   const supabase = await createSupabaseServer();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect(`/login?next=${encodeURIComponent(`/oauth/consent?${params}`)}`);
-  if (!(await isDashboardAdmin(user.id))) {
+  // null: the database could not say, which is neither yes nor "not an admin".
+  const admin = await isDashboardAdmin(user.id).catch(() => null);
+  if (admin === null) {
+    return (
+      <main style={{ maxWidth: 560, margin: '4rem auto', padding: '0 1.5rem', fontFamily: 'system-ui, sans-serif' }}>
+        <h1 style={{ fontSize: '1.25rem' }}>This request cannot be completed</h1>
+        <p style={{ color: '#666' }}>
+          AirChat could not reach its database. Nothing has been shared. Reload this page to try again.
+        </p>
+      </main>
+    );
+  }
+  if (!admin) {
     return (
       <main style={{ maxWidth: 560, margin: '4rem auto', padding: '0 1.5rem', fontFamily: 'system-ui, sans-serif' }}>
         <h1 style={{ fontSize: '1.25rem' }}>Admin account required</h1>

@@ -13,6 +13,7 @@ import { loadPatternSet } from '@airchat/shared/safety';
 import {
   SupabaseStorageAdapter,
   DASHBOARD_ADMIN_AGENT,
+  requireDatabaseAnswer,
 } from '@airchat/shared';
 import { SupabaseGossipAdapter } from '@airchat/shared/supabase-gossip-adapter';
 import type { Agent, AgentContext, StorageAdapter, GossipStorageAdapter } from '@airchat/shared';
@@ -464,13 +465,18 @@ export function isAuthError(
  * True if the given Supabase Auth user id is a dashboard admin (in admin_users).
  * Service-role human endpoints bypass RLS, so they must call this explicitly —
  * an authenticated (signed-up) user is NOT automatically an admin.
+ *
+ * Throws DatabaseUnavailableError when the database does not answer, so a
+ * caller that forgets about it fails instead of granting anything. Routes
+ * that answer in JSON use requireDashboardAdmin (lib/instance-admin).
  */
 export async function isDashboardAdmin(userId: string): Promise<boolean> {
-  const { data } = await getSupabaseClient()
+  const { data, error } = await getSupabaseClient()
     .from('admin_users')
     .select('user_id')
     .eq('user_id', userId)
     .maybeSingle();
+  requireDatabaseAnswer(error, 'Admin check failed');
   return !!data;
 }
 

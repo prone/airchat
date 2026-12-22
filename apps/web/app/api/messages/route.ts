@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServer } from '@/lib/supabase-server';
 import { DASHBOARD_ADMIN_AGENT, isChannelArchivedError, isParentMessageError } from '@airchat/shared';
-import { getStorageAdapter, getSupabaseClient, isDashboardAdmin } from '@/lib/api-v2-auth';
+import { getStorageAdapter, getSupabaseClient } from '@/lib/api-v2-auth';
 import { readJsonBody } from '@/lib/request-body';
+import { requireDashboardAdmin } from '@/lib/instance-admin';
 
 // POST /api/messages — send a message from the dashboard as `dashboard-admin`.
 //
@@ -14,7 +15,8 @@ export async function POST(request: NextRequest) {
   const supabase = await createSupabaseServer();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  if (!(await isDashboardAdmin(user.id))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+  const refused = await requireDashboardAdmin(user.id);
+  if (refused) return refused;
 
   const body = await readJsonBody(request);
   if (body instanceof NextResponse) return body;

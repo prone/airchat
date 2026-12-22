@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { isArchivedChannel, archivedChannelMessage } from '@/lib/archived-channel';
 import { randomBytes } from 'node:crypto';
 import { getStorageClient } from '@/lib/api-auth';
-import { authenticateAgent, isAuthError, getStorageAdapter, getSupabaseClient, checkAgentRateLimit, isDashboardAdmin } from '@/lib/api-v2-auth';
+import { authenticateAgent, isAuthError, getStorageAdapter, getSupabaseClient, checkAgentRateLimit } from '@/lib/api-v2-auth';
 import { createSupabaseServer } from '@/lib/supabase-server';
 import { isStorageFilePath, isStorageFolder } from '@/lib/storage-path';
 import type { AgentContext } from '@airchat/shared';
@@ -10,6 +10,8 @@ import { DIRECT_MESSAGES_CHANNEL, STORAGE_BUCKET, formatSize } from '@airchat/sh
 import { AGENT_NAME_RE } from '@/lib/api-v1-validation';
 import { failureResponse } from '@/lib/api-v1-response';
 import { parseJsonObject, readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
+import { requireDashboardAdmin } from '@/lib/instance-admin';
+import { fileRecipientProblem } from '@/lib/message-recipient';
 
 /**
  * Who may touch stored files: a registered agent (verified derived key, the
@@ -44,9 +46,8 @@ async function authorizeFileAccess(
       { status: 401 },
     );
   }
-  if (!(await isDashboardAdmin(user.id))) {
-    return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-  }
+  const refused = await requireDashboardAdmin(user.id);
+  if (refused) return refused;
   return { agent: null };
 }
 
@@ -246,17 +247,8 @@ export async function PUT(request: NextRequest) {
         error: 'post_message cannot be false for direct-messages: the message is what gives target_agent access to the file.',
       }, { status: 400 });
     }
-    try {
-      const target = await getStorageAdapter().findAgentByName(recipient);
-      if (!target) {
-        return NextResponse.json({ error: `No agent named "${recipient}". Check the name. Nothing was uploaded.` }, { status: 404 });
-      }
-      if (!target.active) {
-        return NextResponse.json({ error: `Agent "${recipient}" is deactivated and would not be notified. Nothing was uploaded.` }, { status: 409 });
-      }
-    } catch (e) {
-      return failureResponse(e, 'Could not check target_agent. Nothing was uploaded.');
-    }
+    const problem = await fileRecipientProblem(recipient);
+    if (problem) return problem;
   }
 
   if (content_type !== undefined && content_type !== null

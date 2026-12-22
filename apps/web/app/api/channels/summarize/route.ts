@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServer } from '@/lib/supabase-server';
-import { isDashboardAdmin } from '@/lib/api-v2-auth';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { summarizeChannel, SummaryError } from '@/lib/summarize';
 import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
+import { requireDashboardAdmin } from '@/lib/instance-admin';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -14,7 +14,8 @@ export async function POST(request: NextRequest) {
   const supabase = await createSupabaseServer();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  if (!(await isDashboardAdmin(user.id))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+  const refused = await requireDashboardAdmin(user.id);
+  if (refused) return refused;
 
   // Cost guard: cap on-demand summaries per admin
   const rl = checkRateLimit(`summarize:${user.id}`, 60_000, 10);

@@ -180,7 +180,13 @@ export async function POST(request: NextRequest) {
   const supabase = await createSupabaseServer();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return oauthError('access_denied', 'Not signed in', 401);
-  if (!(await isDashboardAdmin(user.id))) {
+  let admin: boolean;
+  try {
+    admin = await isDashboardAdmin(user.id);
+  } catch (e) {
+    return oauthUnavailable('admin check', e instanceof Error ? e.message : String(e));
+  }
+  if (!admin) {
     return oauthError('access_denied', 'Admin account required', 403);
   }
 
