@@ -70,6 +70,15 @@ describe('validateTaskInput', () => {
     expect(isPlainTitle('\u{1f469}\u200d')).toBe(false);
   });
 
+  it('allows the non-joiner where Persian and Indic spelling needs it', () => {
+    // "I want" in Persian; "ksha" in Devanagari with a visible virama.
+    expect(isPlainTitle('\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645')).toBe(true);
+    expect(isPlainTitle('\u0915\u094d\u200c\u0937')).toBe(true);
+    for (const bad of ['\u200c\u0645', '\u0645\u200c', '\u0645\u200c\u200c\u062e', '\u0645 \u200c\u062e', 'De\u200cploy', 'a\u200c\u062e']) {
+      expect(isPlainTitle(bad), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
   it('untagged tasks are valid (any agent may claim)', () => {
     const result = validateTaskInput({ title: 'T' });
     expect(result.ok).toBe(true);

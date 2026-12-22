@@ -75,9 +75,17 @@ const TITLE_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e
 const TITLE_INVISIBLE_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0]|[\u{e0000}-\u{e007f}]/u;
 /** The joiner inside one emoji ("woman" + joiner + "laptop"), which is not hidden text. */
 const EMOJI_JOINER_RE = /(?<=\p{Extended_Pictographic}[\ufe0f\u{1f3fb}-\u{1f3ff}]?)\u200d(?=\p{Extended_Pictographic})/gu;
+/**
+ * The non-joiner between two letters of a script that needs it: Persian
+ * spells words with it, and Indic scripts use it after a virama (a combining
+ * mark). In Latin, Greek and Cyrillic it changes nothing a reader can see, so
+ * there it stays refused.
+ */
+const SCRIPT_NON_JOINER_RE =
+  /(?<=(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L}\p{M}*)\u200c(?=(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L})/gu;
 export function isPlainTitle(title: string): boolean {
   return !TITLE_FORBIDDEN_RE.test(title)
-    && !TITLE_INVISIBLE_RE.test(title.replace(EMOJI_JOINER_RE, ''));
+    && !TITLE_INVISIBLE_RE.test(title.replace(EMOJI_JOINER_RE, '').replace(SCRIPT_NON_JOINER_RE, ''));
 }
 export const PLAIN_TITLE_ERROR = 'title must be one line of plain text (no line breaks, control characters or invisible characters)';
 
