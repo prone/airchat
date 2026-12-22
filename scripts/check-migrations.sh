@@ -51,3 +51,8 @@ done
 echo "OK: migrations from 00044 on can be applied again"
 
 run < scripts/check-access.sql
+
+for file in supabase/tests/*.sql; do
+  run < "$file"
+  echo "OK: $(basename "$file")"
+done
