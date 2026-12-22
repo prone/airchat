@@ -8,6 +8,7 @@ import { join } from 'path';
 import { homedir } from 'os';
 import crypto from 'crypto';
 import { hookAgentName } from './check-work-plan.mjs';
+import { keyStore } from './key-store.mjs';
 
 export const airchatDir = join(homedir(), '.airchat');
 export const cacheDir = join(airchatDir, 'cache');
@@ -76,20 +77,14 @@ export async function readJsonBody(res, maxBytes = MAX_HOOK_RESPONSE_BYTES) {
 
 // ── Crypto helpers (mirror packages/shared/src/crypto.ts) ───────────────────
 
-function signRegistration(privKeyHex, payload) {
+function signMessage(privKeyHex, fields) {
   // Reconstruct Ed25519 private key from 32-byte hex seed
   const seed = Buffer.from(privKeyHex, 'hex');
   const pkcs8Header = Buffer.from('302e020100300506032b657004220420', 'hex');
   const key = crypto.createPrivateKey({ key: Buffer.concat([pkcs8Header, seed]), format: 'der', type: 'pkcs8' });
 
   // Canonical JSON array format — must match all SDKs exactly
-  const message = Buffer.from(JSON.stringify([
-    payload.machine_name,
-    payload.agent_name,
-    payload.derived_key_hash,
-    payload.timestamp,
-    payload.nonce,
-  ]), 'utf-8');
+  const message = Buffer.from(JSON.stringify(fields), 'utf-8');
 
   return crypto.sign(null, message, key).toString('base64');
 }
@@ -111,24 +106,11 @@ export function openClient() {
 
   const webUrl = AIRCHAT_WEB_URL.replace(/\/+$/, '');
   const agentName = hookAgentName(MACHINE_NAME, process.cwd(), process.env.AIRCHAT_PROJECT);
-  const agentsDir = join(airchatDir, 'agents');
-  const keyFilePath = join(agentsDir, `${agentName}.key`);
+  let keys;
+  try { keys = keyStore(join(airchatDir, 'agents'), agentName, webUrl); } catch { return null; /* not a URL */ }
 
-  function loadCachedKey() {
-    try {
-      // Single read, no exists-then-read race — ENOENT lands in the catch.
-      const key = readFileSync(keyFilePath, 'utf-8').trim();
-      return /^[0-9a-f]{64}$/.test(key) ? key : null;
-    } catch {
-      return null;
-    }
-  }
-
-  async function ensureDerivedKey() {
-    const cached = loadCachedKey();
-    if (cached) return cached;
-
-    // Generate a new derived key and register it, signed by the machine key.
+  /** Generate a new derived key and register it, signed by the machine key. */
+  async function register() {
     const derivedKey = crypto.randomBytes(32).toString('hex');
     const payload = {
       machine_name: MACHINE_NAME,
@@ -137,28 +119,46 @@ export function openClient() {
       timestamp: new Date().toISOString(),
       nonce: crypto.randomBytes(16).toString('hex'),
     };
+    const fields = [payload.machine_name, payload.agent_name, payload.derived_key_hash, payload.timestamp, payload.nonce];
     const res = await fetch(`${webUrl}/api/v2/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, signature: signRegistration(privateKeyHex, payload) }),
+      body: JSON.stringify({
+        ...payload,
+        signature: signMessage(privateKeyHex, fields),
+        // Names the server it is for; see signRegistrationForServer in crypto.ts.
+        server: keys.origin,
+        server_signature: signMessage(privateKeyHex, ['airchat-register-v2', keys.origin, ...fields]),
+      }),
       redirect: 'error',
-      signal: AbortSignal.timeout(15000),
+      // Lock wait (3 s), this and the request itself (5 s) fit the hook's 15 s.
+      signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) {
       const body = (await readCapped(res, MAX_HOOK_ERROR_BYTES).catch(() => '')) ?? '(body too large to show)';
       throw new Error(`Registration failed: HTTP ${res.status} — ${body}`);
     }
-    try {
-      mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
-      writeFileSync(keyFilePath, derivedKey, { mode: 0o600 });
-    } catch {}
+    try { keys.save(derivedKey); } catch {}
     return derivedKey;
   }
 
   /**
-   * GET a /api/v2 path as this agent. On 401 the derived key is registered
-   * again and the request retried once (the key may have been invalidated).
-   * Returns the fetch Response.
+   * A key that is not `rejected`: the one on disk when it differs, otherwise
+   * a new one. The MCP server and the CLI use the same file, so a key that
+   * stopped working has usually been replaced by one of them.
+   */
+  async function otherKey(rejected) {
+    const onDisk = keys.load();
+    if (onDisk && onDisk !== rejected) return onDisk;
+    return keys.withLock(async () => {
+      const fresh = keys.load();
+      return fresh && fresh !== rejected ? fresh : register();
+    });
+  }
+
+  /**
+   * GET a /api/v2 path as this agent. On 401 another key is tried: first the
+   * one on disk, then a newly registered one. Returns the fetch Response.
    */
   async function get(pathAndQuery, timeoutMs = 5000) {
     const send = (key) => fetch(`${webUrl}${pathAndQuery}`, {
@@ -168,17 +168,11 @@ export function openClient() {
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const used = await ensureDerivedKey();
+    let used = await otherKey(null);
     let res = await send(used);
-    if (res.status === 401) {
-      // Another hook process may have registered a new key meanwhile; try
-      // that one before registering yet another and invalidating theirs.
-      const current = loadCachedKey();
-      if (current && current !== used) res = await send(current);
-    }
-    if (res.status === 401) {
-      try { writeFileSync(keyFilePath, ''); } catch {}
-      res = await send(await ensureDerivedKey());
+    for (let round = 0; res.status === 401 && round < 2; round++) {
+      used = await otherKey(used);
+      res = await send(used);
     }
     return res;
   }

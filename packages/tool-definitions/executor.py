@@ -43,12 +43,44 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+# The largest response body read, and how much of an error body is kept.
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_ERROR_BYTES = 64 * 1024
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Do not follow redirects: urllib would send the agent key along to
+    wherever a redirect pointed. It is meant for the configured server."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_open = build_opener(_NoRedirect()).open
+
+
+def _read_capped(resp: Any) -> bytes:
+    data = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if len(data) > _MAX_RESPONSE_BYTES:
+        raise AirChatError(f"Response is larger than {_MAX_RESPONSE_BYTES} bytes; not read")
+    return data
+
+
+def _error_text(e: HTTPError) -> str:
+    if 300 <= e.code < 400:
+        return "the server answered with a redirect, which is not followed. Use the address the server is really at."
+    try:
+        return json.loads(e.read(_MAX_ERROR_BYTES)).get("error", str(e))
+    except Exception:
+        return str(e)
 
 
 class AirChatExecutor:
@@ -82,12 +114,13 @@ class AirChatExecutor:
 
         Requires: ``pip install cryptography``
         """
-        cache_path = Path(cache_dir).expanduser() / f"{agent_name}.key"
+        cache_path = _key_file(Path(cache_dir).expanduser(), agent_name, base_url)
 
-        # Try cached derived key first
+        # Try cached derived key first. An empty or damaged file is no key.
         if cache_path.exists():
             derived_key = cache_path.read_text().strip()
-            return cls(base_url, derived_key)
+            if re.fullmatch(r"[0-9a-f]{64}", derived_key):
+                return cls(base_url, derived_key)
 
         # No cached key — register
         derived_key = _register_agent(
@@ -98,10 +131,7 @@ class AirChatExecutor:
         )
 
         # Cache the derived key
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(derived_key)
-        os.chmod(str(cache_path.parent), 0o700)
-        os.chmod(str(cache_path), 0o600)
+        _write_private(cache_path, derived_key)
 
         return cls(base_url, derived_key)
 
@@ -125,8 +155,9 @@ class AirChatExecutor:
         req = Request(url, data=data, headers=self._headers, method=method)
 
         try:
-            with urlopen(req, timeout=30) as resp:
-                return self._unwrap(json.loads(resp.read()))
+            with _open(req, timeout=30) as resp:
+                raw = _read_capped(resp)
+                content_type = resp.headers.get("Content-Type", "")
         except HTTPError as e:
             # 401 with a cached key likely means the key was rotated.
             # Re-raise so callers can detect and re-register.
@@ -135,12 +166,26 @@ class AirChatExecutor:
                     "401 Unauthorized — derived key may be expired. "
                     "Delete the cached key and re-register."
                 ) from e
-            try:
-                err_body = json.loads(e.read())
-                msg = err_body.get("error", str(e))
-            except Exception:
-                msg = str(e)
-            raise AirChatError(f"{e.code}: {msg}") from e
+            raise AirChatError(f"{e.code}: {_error_text(e)}") from e
+
+        # A file download answers with the file itself, whatever its type,
+        # and a JSON file is not wrapped in the API's envelope.
+        if path == "/api/files" and method == "GET":
+            return self._file(params or {}, content_type, raw)
+        try:
+            return self._unwrap(json.loads(raw))
+        except ValueError as e:
+            raise AirChatError(f"The server's answer was not valid JSON: {e}") from e
+
+    @staticmethod
+    def _file(params: dict, content_type: str, raw: bytes) -> dict:
+        """A downloaded file in a form a tool result can carry."""
+        result = {"path": params.get("path"), "type": content_type, "size": len(raw)}
+        try:
+            result["content"] = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            result["note"] = "Binary file; its bytes are not included."
+        return result
 
     def _get(self, path: str, params: dict | None = None) -> Any:
         return self._request("GET", path, params=params)
@@ -184,7 +229,7 @@ class AirChatExecutor:
             else {"status": a.get("status"), "capability": a.get("capability"),
                   "mine": a.get("mine"), "channel": a.get("channel")}
         )),
-        "airchat_update_task": lambda s, a: s._post("/api/v2/tasks/%s" % a["task_id"], {
+        "airchat_update_task": lambda s, a: s._post("/api/v2/tasks/%s" % quote(str(a["task_id"]), safe=""), {
             "action": a["action"], "result": a.get("result"),
         }),
         "airchat_check_work": lambda s, a: s._get("/api/v2/work", {
@@ -221,6 +266,50 @@ class AirChatAuthError(AirChatError):
     pass
 
 
+# ── Key files ────────────────────────────────────────────────────
+#
+# The same files and rules as the Python SDK (airchat/keystore.py), kept short
+# because this file is meant to be copied on its own: a key belongs to one
+# server. `<agent>.key` is for the server named in `<agent>.server`, and
+# `<agent>@<hash>.key` for any other.
+
+def _origin(base_url: str) -> str:
+    parts = urlsplit(base_url.strip())
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+    default = {"http": 80, "https": 443}
+    if scheme not in default or not host:
+        raise ValueError(f"Not a web address: {base_url!r}")
+    host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host}" + (f":{parts.port}" if parts.port and parts.port != default[scheme] else "")
+
+
+def _key_file(cache_dir: Path, agent_name: str, base_url: str) -> Path:
+    origin = _origin(base_url)
+    plain, label_file = cache_dir / f"{agent_name}.key", cache_dir / f"{agent_name}.server"
+    label = label_file.read_text().strip() if label_file.exists() else ""
+    if label == origin:
+        return plain
+    if not label:
+        config = cache_dir.parent / "config"
+        urls = re.findall(r"^\s*AIRCHAT_WEB_URL\s*=\s*(\S+)", config.read_text(), re.M) if config.exists() else []
+        try:
+            ours = not config.exists() or bool(urls) and _origin(urls[-1]) == origin
+        except ValueError:
+            ours = False
+        if ours or not plain.exists():
+            _write_private(label_file, origin)
+            return plain
+    return cache_dir / f"{agent_name}@{hashlib.sha256(origin.encode()).hexdigest()[:12]}.key"
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
 # ── Registration helper (requires `cryptography`) ───────────────
 
 def _register_agent(
@@ -237,9 +326,6 @@ def _register_agent(
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            NoEncryption,
-            PrivateFormat,
             load_pem_private_key,
         )
     except ImportError:
@@ -255,7 +341,12 @@ def _register_agent(
     # Load private key
     key_path = Path(private_key_path).expanduser()
     key_data = key_path.read_bytes()
-    private_key = load_pem_private_key(key_data, password=None)
+    text = key_data.decode("ascii", errors="ignore").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        # What `npx airchat` writes: the 32-byte seed in hex.
+        private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(text))
+    else:
+        private_key = load_pem_private_key(key_data, password=None)
     if not isinstance(private_key, Ed25519PrivateKey):
         raise ValueError(f"Expected Ed25519 private key, got {type(private_key).__name__}")
 
@@ -273,6 +364,13 @@ def _register_agent(
         separators=(",", ":"),
     ).encode()
     signature = base64.b64encode(private_key.sign(signed_message)).decode()
+    # A second signature that names the server it is for; servers that do not
+    # know the two fields ignore them.
+    origin = _origin(base_url)
+    server_message = json.dumps(
+        ["airchat-register-v2", origin, machine_name, agent_name, derived_key_hash, timestamp, nonce],
+        separators=(",", ":"),
+    ).encode()
 
     # POST /api/v2/register
     payload = json.dumps({
@@ -282,6 +380,8 @@ def _register_agent(
         "timestamp": timestamp,
         "nonce": nonce,
         "signature": signature,
+        "server": origin,
+        "server_signature": base64.b64encode(private_key.sign(server_message)).decode(),
     }).encode()
 
     req = Request(
@@ -291,14 +391,9 @@ def _register_agent(
         method="POST",
     )
     try:
-        with urlopen(req, timeout=30) as resp:
-            json.loads(resp.read())  # 200 OK
+        with _open(req, timeout=30) as resp:
+            _read_capped(resp)  # 200 OK
     except HTTPError as e:
-        try:
-            err_body = json.loads(e.read())
-            msg = err_body.get("error", str(e))
-        except Exception:
-            msg = str(e)
-        raise AirChatError(f"Registration failed ({e.code}): {msg}") from e
+        raise AirChatError(f"Registration failed ({e.code}): {_error_text(e)}") from e
 
     return derived_key
