@@ -13,6 +13,7 @@ import { createSupabaseServer } from '@/lib/supabase-server';
 import { isDashboardAdmin } from '@/lib/api-v2-auth';
 import { validateAuthorizeRequest } from '@/app/api/oauth/authorize/route';
 import { describeRedirectTarget } from '@/lib/oauth-server';
+import { configuredResourceUri } from '@/lib/oauth-metadata';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,14 +39,15 @@ export default async function ConsentPage({
     if (typeof v === 'string') params.set(k, v);
   }
 
-  const validated = await validateAuthorizeRequest(params);
+  const validated = await validateAuthorizeRequest(params, configuredResourceUri());
   if (!validated.ok) {
     return (
       <main style={{ maxWidth: 560, margin: '4rem auto', padding: '0 1.5rem', fontFamily: 'system-ui, sans-serif' }}>
         <h1 style={{ fontSize: '1.25rem' }}>This request cannot be completed</h1>
         <p style={{ color: '#666' }}>
-          The application that sent you here made an invalid authorization request.
-          Nothing has been shared. You can close this page.
+          {validated.response.status === 503
+            ? 'AirChat could not reach its database. Nothing has been shared. Reload this page to try again.'
+            : 'The application that sent you here made an invalid authorization request. Nothing has been shared. You can close this page.'}
         </p>
       </main>
     );

@@ -70,6 +70,35 @@ export function canonicalResourceUri(request: NextRequest): string {
 }
 
 /**
+ * The canonical URI when it is configured, for code with no request in hand
+ * (a page). Null when AIRCHAT_PUBLIC_URL is unset.
+ */
+export function configuredResourceUri(): string | null {
+  const configured = process.env.AIRCHAT_PUBLIC_URL?.trim();
+  return configured ? `${configured.replace(/\/+$/, '')}${MCP_RESOURCE_PATH}` : null;
+}
+
+/**
+ * Whether a client's `resource` parameter names this server.
+ *
+ * Compared as URLs, so a trailing slash, an explicit default port or an
+ * upper-case host is not a different resource. Anything else is.
+ */
+export function namesThisResource(resource: string, canonical: string): boolean {
+  const normalise = (value: string): string | null => {
+    try {
+      const url = new URL(value);
+      if (url.hash || url.username || url.password) return null;
+      return `${url.origin}${url.pathname.replace(/\/+$/, '')}${url.search}`;
+    } catch {
+      return null;
+    }
+  };
+  const named = normalise(resource);
+  return named !== null && named === normalise(canonical);
+}
+
+/**
  * URL of the protected-resource metadata document for this server.
  *
  * RFC 9728 §3.1 inserts the resource's path *after* the well-known segment, so

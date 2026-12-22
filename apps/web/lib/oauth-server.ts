@@ -148,6 +148,18 @@ export function oauthError(
 }
 
 /**
+ * 503 for a request the database could not answer. Never `invalid_client` or
+ * `invalid_grant`: a client acts on those by registering again, or by throwing
+ * the grant away and sending its user back through consent.
+ */
+export function oauthUnavailable(what: string, detail: string): Response {
+  console.error(`[oauth] ${what} failed: ${detail}`);
+  const res = oauthError('temporarily_unavailable', 'The authorization server is temporarily unavailable', 503);
+  res.headers.set('Retry-After', '5');
+  return res;
+}
+
+/**
  * Redirect hosts of clients we recognise. Anyone can register a client and
  * call it "Claude", so the name proves nothing; the redirect host is where the
  * authorization code is actually delivered, and only these hosts are treated

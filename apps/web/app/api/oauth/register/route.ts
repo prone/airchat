@@ -14,7 +14,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/api-v2-auth';
-import { checkIpRateLimit } from '@/lib/rate-limit';
+import { checkRateLimit } from '@/lib/rate-limit';
 import {
   randomToken,
   sha256,
@@ -23,12 +23,22 @@ import {
 } from '@/lib/oauth-server';
 import { withOAuthCors, oauthPreflight } from '@/lib/mcp-cors';
 import { clientIp } from '@/lib/client-ip';
+import { parseJsonObject } from '@/lib/request-body';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const MAX_REDIRECT_URIS = 5;
+const MAX_REDIRECT_URI_LENGTH = 2048;
 const MAX_NAME_LENGTH = 200;
+/** Five redirect URIs of the full length, a name, and the metadata that is ignored. */
+const MAX_BODY_BYTES = 16 * 1024;
+/**
+ * Every call that succeeds stores a row for good, and a client registers once
+ * per connection. So this has its own count, far below the general limit per
+ * address that the MCP and token endpoints use.
+ */
+const REGISTER_RATE_LIMIT = { windowMs: 60_000, maxRequests: 10 };
 
 /** Preflight, so a browser-based client can register cross-origin. */
 export function OPTIONS() {
@@ -47,7 +57,11 @@ export async function POST(request: NextRequest) {
 async function handleRegister(request: NextRequest): Promise<Response> {
   // Unauthenticated and public, so the IP limit is the only thing standing
   // between this and unbounded row creation.
-  const limited = checkIpRateLimit(clientIp(request));
+  const limited = checkRateLimit(
+    `oauth-register-ip:${clientIp(request)}`,
+    REGISTER_RATE_LIMIT.windowMs,
+    REGISTER_RATE_LIMIT.maxRequests,
+  );
   if (!limited.allowed) {
     return NextResponse.json(
       { error: 'temporarily_unavailable', error_description: 'Rate limit exceeded' },
@@ -55,12 +69,13 @@ async function handleRegister(request: NextRequest): Promise<Response> {
     );
   }
 
-  let body: { redirect_uris?: unknown; client_name?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return oauthError('invalid_client_metadata', 'Body must be JSON');
+  const parsed = await parseJsonObject(request, MAX_BODY_BYTES);
+  if (!parsed.ok) {
+    return parsed.reason === 'too_large'
+      ? oauthError('invalid_client_metadata', `Body must be at most ${MAX_BODY_BYTES / 1024} KB`, 413)
+      : oauthError('invalid_client_metadata', 'Body must be a JSON object');
   }
+  const body = parsed.body;
 
   const redirectUris = body.redirect_uris;
   if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
@@ -68,6 +83,9 @@ async function handleRegister(request: NextRequest): Promise<Response> {
   }
   if (redirectUris.length > MAX_REDIRECT_URIS) {
     return oauthError('invalid_redirect_uri', `At most ${MAX_REDIRECT_URIS} redirect URIs`);
+  }
+  if (redirectUris.some((u) => typeof u === 'string' && u.length > MAX_REDIRECT_URI_LENGTH)) {
+    return oauthError('invalid_redirect_uri', `Each redirect URI must be at most ${MAX_REDIRECT_URI_LENGTH} characters`);
   }
   if (!redirectUris.every((u) => typeof u === 'string' && isSecureRedirectUri(u))) {
     // OAuth 2.1 §1.5: HTTPS, or loopback for native clients. A code delivered

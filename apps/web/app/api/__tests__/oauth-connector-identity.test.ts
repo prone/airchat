@@ -174,6 +174,22 @@ describe('agents that already exist', () => {
     expect(grantedAgent().id).toBe('cli-made');
   });
 
+  it('refuses one that has been deactivated, and says so', async () => {
+    // Its token would be refused on every call, so approving connects nothing.
+    state.agents.push({ id: 'off', name: 'alice-claude-ai', active: false });
+    const res = await approve();
+    expect(res.status).toBe(403);
+    expect((await res.json()).error_description).toMatch(/alice-claude-ai.*deactivated/);
+    expect(state.codes).toHaveLength(0);
+    expect(state.agents[0].active).toBe(false);
+  });
+
+  it('answers 503 when the agent lookup fails, and creates nothing', async () => {
+    state.failTable = 'agents';
+    expect((await approve()).status).toBe(503);
+    expect(state.agents).toHaveLength(0);
+  });
+
   it('refuses a name held by an agent with its own credential', async () => {
     state.agents.push({ id: 'real', name: 'alice-claude-ai', derived_key_hash: 'h' });
     expect((await approve()).status).toBe(500);
@@ -183,7 +199,7 @@ describe('agents that already exist', () => {
   it('refuses rather than guess when it cannot tell whose agent it is', async () => {
     state.agents.push({ id: 'x', name: 'alice-claude-ai' });
     state.failTable = 'connector_tokens';
-    expect((await approve()).status).toBe(500);
+    expect((await approve()).status).toBe(503);
     expect(state.codes).toHaveLength(0);
   });
 });
