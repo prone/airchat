@@ -9,7 +9,8 @@
  *  1. Stale claims — a worker died mid-inference and its task sits `claimed`
  *     forever. Released back to `open` after AIRCHAT_TASK_CLAIM_TIMEOUT_MIN
  *     (default 30; workers' own inference timeout is 10), with a visible
- *     announcement in the task's channel.
+ *     announcement in the task's channel. After its third claim the database
+ *     closes the task as failed instead (migration 00048).
  *  2. Orphaned tasks — `open` past the orphan age with no active agent
  *     advertising a matching capability. Warned once, in the task's channel
  *     (never auto-cancelled: cancel is creator-only by design). Silence is
@@ -146,6 +147,16 @@ async function sweep(): Promise<void> {
   try {
     const released = await adapter.releaseStaleClaims(new Date(now - claimTimeoutMs()).toISOString());
     for (const task of released) {
+      if (task.status === 'done') {
+        console.log(`[task-janitor] gave up on task ${task.id} (${task.title})`);
+        await announce(
+          task.channel_id,
+          `[task ${task.id.slice(0, 8)} failed] ${task.title}\nClosed: several agents claimed it and none completed it within ${Math.round(claimTimeoutMs() / 60000)} minutes. Post it again to retry.`,
+          task.id,
+          'failed',
+        );
+        continue;
+      }
       console.log(`[task-janitor] released stale claim on task ${task.id} (${task.title})`);
       await announce(
         task.channel_id,

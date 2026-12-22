@@ -307,13 +307,15 @@ export class SupabaseStorageAdapter implements StorageAdapter {
     }
   }
 
-  async releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string }>> {
+  async releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string; status: TaskStatus }>> {
     const { data, error } = await this.client
       .from('tasks')
       .update({ status: 'open', claimed_by: null, claimed_at: null })
       .eq('status', 'claimed')
       .lt('claimed_at', cutoffIso)
-      .select('id, title, channel_id');
+      // The status as stored: the tasks_attempts trigger (migration 00048)
+      // closes a task instead of reopening it after its third claim.
+      .select('id, title, channel_id, status');
     if (error) throw new Error(`Failed to release stale claims: ${error.message}`);
     return data ?? [];
   }

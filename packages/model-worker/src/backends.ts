@@ -31,8 +31,15 @@ export interface DiscoveredModel {
   family?: string;
 }
 
-/** Largest `max_tokens` a task may ask an OpenAI-compatible backend for. */
+/** Largest output, in tokens, a task may ask any backend for. */
 export const MAX_TASK_MAX_TOKENS = 32_768;
+
+/**
+ * Output limit when the task does not name one. Without it a backend decides,
+ * and for some that means running until the context window is full. A task
+ * result holds about this much text; one that needs more can ask for it.
+ */
+export const DEFAULT_TASK_MAX_TOKENS = 8_192;
 
 /**
  * The sampling options a task may set on an OpenAI-compatible request.
@@ -90,6 +97,24 @@ export function allowedOllamaOptions(options: Record<string, unknown> | undefine
     ...rest,
     ...(stop !== undefined ? { stop } : {}),
     ...(maxTokens !== undefined ? { num_predict: maxTokens } : {}),
+  };
+}
+
+/**
+ * The same allow-list for the Anthropic Messages API: the output limit and
+ * the stop strings. The API (version 2026-10-21) answers 400 to
+ * `temperature`, `top_p` and `top_k` on every model, so a caller's values are
+ * dropped and Claude samples with its defaults.
+ */
+export function allowedAnthropicOptions(
+  options: Record<string, unknown> | undefined,
+): { max_tokens?: number; stop_sequences?: string[] } {
+  const { max_tokens: maxTokens, stop } = allowedChatOptions(options);
+  // It also refuses a stop string that is only blank space.
+  const stops = (stop === undefined ? [] : [stop].flat() as string[]).filter((s) => s.trim());
+  return {
+    ...(typeof maxTokens === 'number' ? { max_tokens: maxTokens } : {}),
+    ...(stops.length > 0 ? { stop_sequences: stops } : {}),
   };
 }
 
@@ -199,7 +224,7 @@ export class OllamaBackend implements ModelBackend {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages, stream: false, options: allowedOllamaOptions(options) }),
+        body: JSON.stringify({ model, messages, stream: false, options: { num_predict: DEFAULT_TASK_MAX_TOKENS, ...allowedOllamaOptions(options) } }),
       },
       this.inferenceTimeoutMs
     )) as { message?: { content?: string }; prompt_eval_count?: number; eval_count?: number };
@@ -261,6 +286,7 @@ export interface AnthropicMessagesClient {
     create(params: {
       model: string;
       max_tokens: number;
+      stop_sequences?: string[];
       system?: string;
       messages: Array<{ role: 'user' | 'assistant'; content: string }>;
     }): Promise<{
@@ -316,11 +342,9 @@ export class AnthropicBackend implements ModelBackend {
 
     const response = await this.client.messages.create({
       model,
-      max_tokens: typeof options?.max_tokens === 'number' ? options.max_tokens : 8192,
+      max_tokens: DEFAULT_TASK_MAX_TOKENS,
+      ...allowedAnthropicOptions(options),
       ...(system ? { system } : {}),
-      // No sampling options: the Messages API (version 2026-10-21) answers 400
-      // to `temperature`, `top_p` and `top_k` on every model, so a caller's
-      // value is dropped here and Claude samples with its defaults.
       messages: turns,
     });
 
@@ -336,8 +360,8 @@ export class AnthropicBackend implements ModelBackend {
       .filter((b) => b.type === 'text' && typeof b.text === 'string')
       .map((b) => b.text)
       .join('\n');
-    if (!text) throw new Error('Anthropic response contained no text content');
-
+    // Blank text is returned as it is, with its usage: the call was billed,
+    // and the worker turns a blank answer into an error result.
     const u = response.usage;
     const usage = u && (validCount(u.input_tokens) || validCount(u.output_tokens))
       ? {
@@ -372,6 +396,16 @@ export class OpenAICompatBackend implements ModelBackend {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.name = name ?? (this.baseUrl.includes('openrouter.ai') ? 'openrouter' : 'openai-compat');
     this.concurrency = urlLocation(this.baseUrl) === 'remote' ? Math.max(1, remoteConcurrency) : 1;
+  }
+
+  /** OpenAI's own reasoning models refuse `max_tokens`; the compatible servers
+   *  (vLLM, LM Studio, llama.cpp, OpenRouter) are only sure to know that name. */
+  private get maxTokensField(): 'max_tokens' | 'max_completion_tokens' {
+    try {
+      return new URL(this.baseUrl).hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens';
+    } catch {
+      return 'max_tokens';
+    }
   }
 
   private headers(): Record<string, string> {
@@ -440,6 +474,7 @@ export class OpenAICompatBackend implements ModelBackend {
   }
 
   async chat(model: string, messages: ChatMessage[], options?: Record<string, unknown>): Promise<ChatResult> {
+    const { max_tokens: maxTokens = DEFAULT_TASK_MAX_TOKENS, ...rest } = allowedChatOptions(options);
     const data = (await fetchJson(
       `${this.baseUrl}/chat/completions`,
       {
@@ -447,14 +482,16 @@ export class OpenAICompatBackend implements ModelBackend {
         headers: this.headers(),
         // Options first, then model and messages, so nothing a task sends can
         // replace the model the worker resolved or the conversation itself.
-        body: JSON.stringify({ ...allowedChatOptions(options), model, messages }),
+        body: JSON.stringify({ ...rest, [this.maxTokensField]: maxTokens, model, messages }),
       },
       this.inferenceTimeoutMs
     )) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{ message?: { content?: string | null } }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
-    const content = data.choices?.[0]?.message?.content;
+    const message = data.choices?.[0]?.message;
+    // null is how a model that produced no text answers; it was still billed.
+    const content = message?.content === null ? '' : message?.content;
     if (typeof content !== 'string') {
       throw new Error(`${this.name} response had no message content`);
     }

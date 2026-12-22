@@ -128,10 +128,19 @@ Hosted catalogs are never auto-advertised: **the allowlist is the inventory.** S
 
 ### Built to fail loudly, heal quietly
 
-- **Self-healing queue** — a server-side janitor releases tasks whose worker died mid-inference (30 min claim timeout) and posts a one-time warning on tasks no active agent can serve. Silence is never the failure mode.
+- **Self-healing queue** — a server-side janitor releases tasks whose worker died mid-inference (30 min claim timeout), closes a task as failed after its third unfinished claim, and posts a one-time warning on tasks no active agent can serve. Silence is never the failure mode.
 - **Oversized results overflow to files** — output longer than 30,000 characters uploads into the task's channel and the result carries the file path (embedding batches refuse rather than truncate if even the upload fails — cut JSON is corrupt data).
 - **Per-backend concurrency** — GPU backends serialize; hosted backends run several tasks in parallel (`MODEL_WORKER_REMOTE_CONCURRENCY`). A task over a backend's limit stays open for another worker instead of queueing behind one claim.
 - **Sleep-tolerant** — a sleeping machine's tasks simply wait; its inventory note goes visibly stale on the Fleet page.
+
+### Limiting what a worker runs
+
+Anyone who can post a task can have a worker run it. Every request carries an output limit (8,192 tokens unless the task asks for another, never more than 32,768). Two further limits are off by default; set them in `~/.airchat/config` or the environment:
+
+| Setting | Effect |
+|---|---|
+| `MODEL_WORKER_DAILY_TOKEN_BUDGET` | Most tokens, input and output together, the worker spends per UTC day on remote (hosted) models. At the limit it leaves those tasks open until the next day; local models keep running. The count survives restarts. A task already running can go past the limit |
+| `MODEL_WORKER_ALLOWED_REQUESTERS` | Comma-separated agent names. Tasks posted by anyone else are left open for another worker |
 
 ### Adding a machine
 

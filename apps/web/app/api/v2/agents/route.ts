@@ -166,6 +166,9 @@ export async function GET(request: NextRequest) {
 
         const card = ((a.metadata as Record<string, unknown> | null)?.card ?? null) as AgentCard | null;
         return {
+          // Tasks and messages name their author by id; a model worker with a
+          // list of allowed requesters resolves names through this.
+          id: a.id,
           name: a.name,
           active: a.active,
           last_seen_at: a.last_seen_at,

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AnthropicBackend, OllamaBackend, OpenAICompatBackend, allowedChatOptions, allowedOllamaOptions, MAX_TASK_MAX_TOKENS, type AnthropicMessagesClient } from './backends.js';
+import { AnthropicBackend, OllamaBackend, OpenAICompatBackend, allowedChatOptions, allowedOllamaOptions, MAX_TASK_MAX_TOKENS, DEFAULT_TASK_MAX_TOKENS, type AnthropicMessagesClient } from './backends.js';
 
 function fakeClient(response: {
   stop_reason: string | null;
@@ -102,10 +102,24 @@ describe('AnthropicBackend', () => {
       .rejects.toThrow(/refusal: cyber/);
   });
 
-  it('throws when the response has no text blocks', async () => {
-    const backend = new AnthropicBackend('key', ['claude-haiku-4-5'], 1000, fakeClient({ stop_reason: 'end_turn', content: [{ type: 'thinking' }] }));
-    await expect(backend.chat('claude-haiku-4-5', [{ role: 'user', content: 'x' }]))
-      .rejects.toThrow(/no text content/);
+  it('returns blank text with its usage when the response has no text blocks', async () => {
+    const backend = new AnthropicBackend('key', ['claude-haiku-4-5'], 1000, fakeClient({
+      stop_reason: 'max_tokens', content: [{ type: 'thinking' }], usage: { input_tokens: 5, output_tokens: 8192 },
+    }));
+    const out = await backend.chat('claude-haiku-4-5', [{ role: 'user', content: 'x' }]);
+    expect(out).toMatchObject({ text: '', usage: { output_tokens: 8192 } });
+  });
+
+  it('caps max_tokens, ignores a bad value and sets a default', async () => {
+    const sent = async (options?: Record<string, unknown>) => {
+      const client = fakeClient({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] });
+      await new AnthropicBackend('key', ['m'], 1000, client).chat('m', [{ role: 'user', content: 'hi' }], options);
+      return client.create.mock.calls[0][0];
+    };
+    expect((await sent({ max_tokens: 10_000_000 })).max_tokens).toBe(MAX_TASK_MAX_TOKENS);
+    expect((await sent({ max_tokens: 1.5 })).max_tokens).toBe(DEFAULT_TASK_MAX_TOKENS);
+    expect((await sent()).max_tokens).toBe(DEFAULT_TASK_MAX_TOKENS);
+    expect((await sent({ stop: ['END', ' '], model: 'other' }))).toMatchObject({ model: 'm', stop_sequences: ['END'] });
   });
 
   it('maps all four usage counts, defaulting missing cache fields to 0', async () => {
@@ -254,14 +268,22 @@ describe('OpenAICompatBackend.chat request body', () => {
     await backend.chat('m', [{ role: 'user', content: 'hi' }], {
       stream: true, tools: [{}], n: 50, user: 'x', logit_bias: {}, temperature: 0.2,
     });
-    expect(Object.keys(sentBody(fetchMock)).sort()).toEqual(['messages', 'model', 'temperature']);
+    expect(Object.keys(sentBody(fetchMock)).sort()).toEqual(['max_tokens', 'messages', 'model', 'temperature']);
   });
 
-  it('sends only model and messages when there are no options', async () => {
+  it('sends only model, messages and the default output limit when there are no options', async () => {
     const fetchMock = stubFetch(reply);
     const backend = new OpenAICompatBackend('http://127.0.0.1:1234/v1', null, 1000, null);
     await backend.chat('m', [{ role: 'user', content: 'hi' }]);
-    expect(Object.keys(sentBody(fetchMock)).sort()).toEqual(['messages', 'model']);
+    expect(Object.keys(sentBody(fetchMock)).sort()).toEqual(['max_tokens', 'messages', 'model']);
+    expect(sentBody(fetchMock).max_tokens).toBe(DEFAULT_TASK_MAX_TOKENS);
+  });
+
+  it('names the output limit as OpenAI itself requires', async () => {
+    const fetchMock = stubFetch(reply);
+    await new OpenAICompatBackend('https://api.openai.com/v1', 'k', 1000, ['m']).chat('m', [{ role: 'user', content: 'hi' }], { max_tokens: 50 });
+    expect(sentBody(fetchMock)).toMatchObject({ max_completion_tokens: 50 });
+    expect(sentBody(fetchMock)).not.toHaveProperty('max_tokens');
   });
 });
 
@@ -315,7 +337,7 @@ describe('OllamaBackend.chat options', () => {
     const backend = new OllamaBackend('http://127.0.0.1:11434', 1000);
     await backend.chat('qwen2.5:0.5b', [{ role: 'user', content: 'hi' }], { temperature: 0.1, num_ctx: 1_000_000, num_gpu: 99 });
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
-    expect(body.options).toEqual({ temperature: 0.1 });
+    expect(body.options).toEqual({ temperature: 0.1, num_predict: DEFAULT_TASK_MAX_TOKENS });
     expect(body.model).toBe('qwen2.5:0.5b');
   });
 });

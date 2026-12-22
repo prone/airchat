@@ -21,6 +21,12 @@
  *   MODEL_WORKER_ANTHROPIC_MODELS comma allowlist, default claude-haiku-4-5
  *   MODEL_WORKER_REMOTE_CONCURRENCY parallel tasks per remote/hosted backend
  *                                (default 4; local GPU backends always run 1)
+ *   MODEL_WORKER_DAILY_TOKEN_BUDGET most tokens (input + output) this worker may
+ *                                spend per UTC day on remote/hosted models; at the
+ *                                limit it leaves such tasks open until the next
+ *                                day. Local models are not counted. Default: off
+ *   MODEL_WORKER_ALLOWED_REQUESTERS comma list of agent names whose tasks this
+ *                                worker runs; others are left open. Default: anyone
  *   MODEL_WORKER_POLL_MS         default 20000
  *   MODEL_WORKER_SUFFIX          agent name suffix, default "models"
  */
@@ -29,28 +35,16 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 import { AirChatRestClient } from '@airchat/shared/rest-client';
-import { modelToCapability, modelMatches, Backoff, describeFailure, formatDelay } from '@airchat/shared';
+import { modelToCapability, Backoff, describeFailure, formatDelay } from '@airchat/shared';
 import { buildCard, buildInventoryNote, buildInventoryProperties } from './inventory.js';
 import {
   AnthropicBackend,
   OllamaBackend,
   OpenAICompatBackend,
-  type BackendUsage,
-  type ChatMessage,
-  type DiscoveredModel,
   type ModelBackend,
 } from './backends.js';
-import {
-  MAX_RESULT_CHARS,
-  buildEmbedPayload,
-  chatOverflowResult,
-  embedOverflowRefusal,
-  embedOverflowResult,
-  overflowFilename,
-  parseEmbedBody,
-  parseTaskBody,
-  shapeResult,
-} from './task-payload.js';
+import { RequesterAllowList, TokenBudget, parseRequesters, parseTokenBudget } from './limits.js';
+import { pickModel, serveTask, type ServedModel, type TaskRow } from './serve.js';
 
 const INVENTORY_REFRESH_MS = 60 * 60 * 1000;
 const POLL_BACKOFF_MAX_MS = 5 * 60 * 1000;
@@ -74,6 +68,10 @@ interface WorkerConfig {
   anthropicKey: string | null;
   anthropicModels: string[];
   remoteConcurrency: number;
+  /** Null: no limit. */
+  dailyTokenBudget: number | null;
+  /** Null: anyone. */
+  allowedRequesters: string[] | null;
 }
 
 function loadConfig(): WorkerConfig {
@@ -110,7 +108,21 @@ function loadConfig(): WorkerConfig {
   const pollMsRaw = parseInt(get('MODEL_WORKER_POLL_MS') ?? '', 10);
   const openaiModels = get('MODEL_WORKER_OPENAI_MODELS');
 
+  // A limit that was meant to be set but cannot be read must not quietly
+  // become no limit.
+  let dailyTokenBudget: number | null;
+  let allowedRequesters: string[] | null;
+  try {
+    dailyTokenBudget = parseTokenBudget(get('MODEL_WORKER_DAILY_TOKEN_BUDGET'));
+    allowedRequesters = parseRequesters(get('MODEL_WORKER_ALLOWED_REQUESTERS'));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  }
+
   return {
+    dailyTokenBudget,
+    allowedRequesters,
     airchatWebUrl,
     machineName,
     privateKeyHex,
@@ -142,11 +154,6 @@ function loadConfig(): WorkerConfig {
 
 // ── Inventory ───────────────────────────────────────────────────────────────
 
-interface ServedModel extends DiscoveredModel {
-  capability: string;
-  backendRef: ModelBackend;
-}
-
 async function discoverAll(backends: ModelBackend[]): Promise<ServedModel[]> {
   const served = new Map<string, ServedModel>();
   for (const backend of backends) {
@@ -168,154 +175,6 @@ async function discoverAll(backends: ModelBackend[]): Promise<ServedModel[]> {
 }
 
 // Card / note / properties construction lives in inventory.ts.
-
-// ── Task serving ────────────────────────────────────────────────────────────
-
-interface TaskRow {
-  id: string;
-  title: string;
-  body: string | null;
-  channel_id?: string | null;
-  /** Channel name joined server-side by listTasks — the reliable way to know
-   *  the task's channel, since /api/v2/channels only lists channels this
-   *  agent is a member of while tasks are matched fleet-wide. */
-  channels?: { name: string } | null;
-  capability_tags: string[] | null;
-}
-
-// channel_id → name, for uploading overflow files into the task's channel.
-let channelCache: { map: Map<string, string>; fetchedAt: number } | null = null;
-const CHANNEL_CACHE_TTL_MS = 5 * 60 * 1000;
-
-async function refreshChannelCache(client: AirChatRestClient): Promise<void> {
-  const raw = await client.listChannels() as any;
-  const channels = (raw?.data ?? raw)?.channels ?? [];
-  channelCache = {
-    map: new Map(channels.map((c: { id: string; name: string }) => [c.id, c.name])),
-    fetchedAt: Date.now(),
-  };
-}
-
-/** Fallback resolution only — listChannels returns just the channels this
- *  agent is a MEMBER of, so a task from a channel the worker never posted in
- *  is invisible here. Prefer the `channels.name` joined onto the task row.
- *  A miss refreshes the cache once and retries; it is never cached as a
- *  negative result, so a later call can still succeed. */
-async function channelNameById(client: AirChatRestClient, channelId: string | null | undefined): Promise<string | null> {
-  if (!channelId) return null;
-  if (!channelCache || Date.now() - channelCache.fetchedAt > CHANNEL_CACHE_TTL_MS) {
-    await refreshChannelCache(client);
-  }
-  const hit = channelCache!.map.get(channelId);
-  if (hit) return hit;
-  await refreshChannelCache(client);
-  return channelCache!.map.get(channelId) ?? null;
-}
-
-/** Upload oversized output as a file in the task's channel. Returns the
- *  storage path, or the failure reason — which callers put IN the task
- *  result, because worker logs are invisible on Task-Scheduler machines. */
-async function uploadOverflow(
-  client: AirChatRestClient,
-  task: TaskRow,
-  kind: 'result' | 'embeddings',
-  content: string,
-): Promise<{ path: string } | { error: string }> {
-  try {
-    const channel = task.channels?.name ?? await channelNameById(client, task.channel_id);
-    if (!channel) return { error: `channel ${task.channel_id ?? '(missing)'} not resolvable` };
-    const raw = await client.uploadFile(
-      overflowFilename(task.id, kind),
-      content,
-      channel,
-      kind === 'embeddings' ? 'application/json' : 'text/plain',
-      'utf-8',
-    ) as any;
-    const path = (raw?.data ?? raw)?.file?.path;
-    if (typeof path !== 'string') return { error: `upload response carried no file path: ${JSON.stringify(raw).slice(0, 120)}` };
-    return { path };
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    console.error(`[model-worker] overflow upload failed for task ${task.id}: ${reason}`);
-    return { error: reason };
-  }
-}
-
-function pickModel(task: TaskRow, models: ServedModel[]): ServedModel | null {
-  const req = parseTaskBody(task.body ?? task.title);
-  if (req.model) {
-    // Fuzzy on purpose: callers say "nomic-embed-text", registries say
-    // "nomic-embed-text:latest". Exact-name-only matching failed in the field.
-    return models.find((m) => modelMatches(m, req.model!)) ?? null;
-  }
-  for (const tag of task.capability_tags ?? []) {
-    const byTag = models.find((m) => m.capability === tag);
-    if (byTag) return byTag;
-  }
-  // Generic "llm" tag: prefer a local chat model, smallest first (fastest answer).
-  const llms = models
-    .filter((m) => m.kind === 'llm')
-    .sort((a, b) => (a.sizeBytes ?? Infinity) - (b.sizeBytes ?? Infinity));
-  return llms.find((m) => m.location === 'local') ?? llms[0] ?? null;
-}
-
-async function serveTask(client: AirChatRestClient, task: TaskRow, model: ServedModel | null): Promise<void> {
-  try {
-    await client.updateTask(task.id, 'claim');
-  } catch {
-    return; // 409 = someone else got it; anything else, next poll retries
-  }
-  console.log(`[model-worker] claimed task ${task.id}: ${task.title}`);
-
-  let result: string;
-  let usage: BackendUsage | undefined;
-  try {
-    if (!model) {
-      result = 'ERROR: no model on this worker matches the task';
-    } else if (model.kind === 'embed') {
-      if (!model.backendRef.embed) {
-        result = `ERROR: backend ${model.backend} cannot serve embeddings`;
-      } else {
-        const req = parseEmbedBody(task.body ?? task.title);
-        const { vectors: embeddings, usage: embedUsage } = await model.backendRef.embed(model.name, req.input);
-        usage = embedUsage;
-        const payload = buildEmbedPayload(model.name, embeddings);
-        if (payload.length <= MAX_RESULT_CHARS) {
-          result = payload;
-        } else {
-          const dims = embeddings[0]?.length ?? 0;
-          const up = await uploadOverflow(client, task, 'embeddings', payload);
-          result = 'path' in up
-            ? embedOverflowResult(model.name, embeddings.length, dims, up.path)
-            : `${embedOverflowRefusal(payload.length, embeddings.length, dims)} [upload error: ${up.error}]`;
-        }
-        console.log(`[model-worker] task ${task.id} embedded ${req.input.length} input(s) with ${model.name}`);
-      }
-    } else {
-      const req = parseTaskBody(task.body ?? task.title);
-      const messages: ChatMessage[] = req.messages;
-      const { text: output, usage: chatUsage } = await model.backendRef.chat(model.name, messages, req.options);
-      usage = chatUsage;
-      if (output.length <= MAX_RESULT_CHARS) {
-        result = output;
-      } else {
-        const up = await uploadOverflow(client, task, 'result', output);
-        // Truncation is an acceptable chat fallback; corrupt text reads fine.
-        result = 'path' in up ? chatOverflowResult(output, up.path) : shapeResult(output);
-      }
-      console.log(`[model-worker] task ${task.id} served by ${model.name} (${output.length} chars)`);
-    }
-  } catch (err) {
-    result = `ERROR: inference failed: ${err instanceof Error ? err.message : String(err)}`;
-    console.error(`[model-worker] task ${task.id}: ${result}`);
-  }
-
-  try {
-    await client.updateTask(task.id, 'complete', result, usage);
-  } catch (err) {
-    console.error(`[model-worker] failed to complete task ${task.id}: ${err instanceof Error ? err.message : err}`);
-  }
-}
 
 // ── Main loop ───────────────────────────────────────────────────────────────
 
@@ -397,6 +256,14 @@ async function main(): Promise<void> {
   };
   await publishInventory();
 
+  const budget = config.dailyTokenBudget === null ? null : new TokenBudget(
+    config.dailyTokenBudget,
+    join(homedir(), '.airchat', `model-worker-tokens-${agentName}.json`),
+  );
+  if (budget) console.log(`[model-worker] daily budget for remote models: ${config.dailyTokenBudget} tokens`);
+  const requesters = config.allowedRequesters === null ? null : new RequesterAllowList(config.allowedRequesters, client);
+  if (requesters) console.log(`[model-worker] serving only tasks posted by: ${config.allowedRequesters!.join(', ')}`);
+
   let lastInventoryAt = Date.now();
   let polling = false;
   // Backoff after a failed poll: 20s doubling to 5m (+/-20% jitter). The
@@ -442,9 +309,10 @@ async function main(): Promise<void> {
       const myCaps = hasLlm ? new Set([...specificCaps, 'llm']) : specificCaps;
       // Untagged tasks match every agent — leave those to humans and
       // general-purpose agents; only claim tasks that name a model capability.
-      const candidates = (work.open_matching ?? []).filter(
+      const matching = (work.open_matching ?? []).filter(
         (t) => (t.capability_tags ?? []).some((tag) => myCaps.has(tag))
       );
+      const candidates = requesters ? await requesters.filter(matching) : matching;
       for (const task of candidates) {
         const model = pickModel(task, models);
         if (!model) {
@@ -462,10 +330,12 @@ async function main(): Promise<void> {
         const backend = model.backendRef;
         const current = inFlight.get(backend.name) ?? 0;
         if (current >= backend.concurrency) continue; // at capacity — leave it open
+        if (budget && !budget.reserve(model)) continue; // spent for today — leave it open
         inFlight.set(backend.name, current + 1);
-        void serveTask(client, task, model)
+        void serveTask(client, task, model, budget)
           .catch(() => {})
           .finally(() => {
+            budget?.release(model);
             inFlight.set(backend.name, Math.max(0, (inFlight.get(backend.name) ?? 1) - 1));
           });
       }

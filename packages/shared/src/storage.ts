@@ -200,9 +200,11 @@ export interface StorageAdapter {
   /**
    * Release tasks stuck in `claimed` past the cutoff back to `open` — the
    * worker that claimed them died mid-inference or never completed. Returns
-   * the released tasks so the caller can announce them.
+   * the released tasks so the caller can announce them. A task whose `status`
+   * comes back as 'done' was not reopened: it has failed too often, and its
+   * result says so.
    */
-  releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string }>>;
+  releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string; status: TaskStatus }>>;
 
   /** Open tasks created inside [fromIso, toIso) — the janitor's warn window. */
   listOpenTasksCreatedBetween(fromIso: string, toIso: string): Promise<Task[]>;
