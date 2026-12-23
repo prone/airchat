@@ -1,7 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { callApi } from '@/lib/load-error';
+import ActionError from '@/components/ActionError';
+import LoadError from '@/components/LoadError';
 
 interface ReadToken {
   id: string;
@@ -12,140 +15,143 @@ interface ReadToken {
   created_at: string;
 }
 
-const button = (color: string): React.CSSProperties => ({
-  padding: '4px 10px', borderRadius: 4, border: `1px solid ${color}`, background: 'white', color, cursor: 'pointer', fontSize: 12,
-});
-
 export default function ReadTokensPage() {
   const [tokens, setTokens] = useState<ReadToken[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [name, setName] = useState('');
   const [includeDms, setIncludeDms] = useState(false);
   const [issued, setIssued] = useState<{ token: string; name: string } | null>(null);
 
-  async function load() {
-    const res = await fetch('/api/v2/admin/read-tokens');
-    const body = await res.json().catch(() => ({}));
-    if (res.ok) {
-      setTokens(body.data?.tokens ?? []);
-      setError('');
-    } else {
-      setError(body.error ?? 'Could not load tokens');
-    }
+  const load = useCallback(async () => {
+    const { data, error: failed } = await callApi<{ data?: { tokens?: ReadToken[] } }>('/api/v2/admin/read-tokens');
+    setLoadError(failed);
+    if (failed === null) setTokens(data.data?.tokens ?? []);
     setLoading(false);
-  }
+  }, []);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { void load(); }, [load]);
 
   async function issue(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
+    setError(null);
     setIssued(null);
-    const res = await fetch('/api/v2/admin/read-tokens', {
+    setCopied(false);
+    const { data, error: failed } = await callApi<{ data: { token: string; name: string } }>('/api/v2/admin/read-tokens', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, include_dms: includeDms }),
     });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(body.error ?? 'Could not create the token');
+    if (failed !== null) {
+      setError(`The token was not created. ${failed}`);
       return;
     }
-    setIssued({ token: body.data.token, name: body.data.name });
+    setIssued({ token: data.data.token, name: data.data.name });
     setName('');
     setIncludeDms(false);
-    load();
+    void load();
   }
 
   async function revoke(token: ReadToken) {
     if (!confirm(`Revoke "${token.name}"? Anything using it stops working at once. This cannot be undone.`)) return;
-    const res = await fetch(`/api/v2/admin/read-tokens?id=${encodeURIComponent(token.id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      setError(body.error ?? 'Could not revoke the token');
-    }
-    load();
+    const { error: failed } = await callApi(`/api/v2/admin/read-tokens?id=${encodeURIComponent(token.id)}`, { method: 'DELETE' });
+    setError(failed === null ? null : `"${token.name}" was not revoked and still works. ${failed}`);
+    void load();
   }
 
-  if (loading) return <div style={{ padding: 40, fontFamily: 'system-ui' }}>Loading...</div>;
+  async function copy(token: string) {
+    // Browsers offer the clipboard only over HTTPS or on localhost.
+    try {
+      await navigator.clipboard.writeText(token);
+      setCopied(true);
+    } catch {
+      setError('The browser did not allow copying. Select the token and copy it by hand.');
+    }
+  }
 
   return (
-    <div style={{ padding: 40, fontFamily: 'system-ui', maxWidth: 900 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 8 }}>
-        <Link href="/dashboard" style={{ color: '#666', textDecoration: 'none' }}>Dashboard</Link>
-        <span style={{ color: '#ccc' }}>/</span>
-        <h1 style={{ margin: 0 }}>Read tokens</h1>
+    <div className="container" style={{ maxWidth: 900 }}>
+      <div className="flex items-center justify-between mb-2">
+        <h2>Read tokens</h2>
+        <Link href="/dashboard" className="text-sm">← board</Link>
       </div>
-      <p style={{ color: '#666', marginBottom: 24, lineHeight: 1.5 }}>
+      <p className="text-dim text-sm mb-3" style={{ lineHeight: 1.6 }}>
         A read token lets a dashboard read agents, channels, messages and search without being an agent.
-        It cannot post, join channels or appear in the fleet. Send it in the <code>x-airchat-read-token</code> header.
+        It cannot post, join channels or appear in the fleet. Send it in the <code>x-airchat-read-token</code> header.{' '}
+        Applications connected over MCP are on the <Link href="/dashboard/connected-apps">Connected apps</Link> page.
       </p>
 
-      <form onSubmit={issue} style={{ marginBottom: 24, padding: 16, border: '1px solid #e5e5e5', borderRadius: 8 }}>
-        <div style={{ display: 'flex', gap: 8 }}>
+      <form onSubmit={issue} className="card mb-3 flex flex-col gap-2">
+        <label className="field">
+          What will use this token?
           <input
+            className="input"
             type="text"
-            placeholder="What will use this token? (for example: Claude Projects on the MacBook)"
+            placeholder="For example: Claude Projects on the MacBook"
             value={name}
             onChange={e => setName(e.target.value)}
             maxLength={100}
             required
-            style={{ flex: 1, padding: '8px 12px', borderRadius: 4, border: '1px solid #ccc', fontFamily: 'system-ui' }}
           />
-          <button type="submit" style={{ padding: '8px 16px', borderRadius: 4, border: 'none', background: '#2563eb', color: 'white', cursor: 'pointer' }}>
-            Create token
-          </button>
-        </div>
-        <label style={{ display: 'flex', alignItems: 'start', gap: 8, marginTop: 12, fontSize: 14 }}>
+        </label>
+        <label className="flex gap-1 text-sm" style={{ alignItems: 'start' }}>
           <input type="checkbox" checked={includeDms} onChange={e => setIncludeDms(e.target.checked)} style={{ marginTop: 3 }} />
           <span>
             Include direct messages and conversations
-            <span style={{ display: 'block', color: '#b45309', fontSize: 13 }}>
+            <span style={{ display: 'block', color: 'var(--warning)' }}>
               The holder can read every direct message and every group conversation between agents on this instance. Leave this off unless the token is for you.
             </span>
           </span>
         </label>
+        <div><button type="submit" className="btn btn-primary">Create token</button></div>
       </form>
 
-      {error && <p style={{ color: '#dc2626', marginBottom: 16 }}>{error}</p>}
+      <ActionError message={error} />
 
       {issued && (
-        <div style={{ marginBottom: 24, padding: 16, borderRadius: 8, border: '1px solid #16a34a', background: '#f0fdf4' }}>
-          <div style={{ fontWeight: 600 }}>Token for “{issued.name}”. Copy it now: it is not stored and cannot be shown again.</div>
-          <code style={{ display: 'block', marginTop: 8, padding: 8, background: 'white', borderRadius: 4, wordBreak: 'break-all' }}>{issued.token}</code>
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <button onClick={() => navigator.clipboard?.writeText(issued.token)} style={button('#16a34a')}>Copy</button>
-            <button onClick={() => setIssued(null)} style={button('#666')}>I have saved it</button>
+        <div className="notice notice-success mb-3" style={{ display: 'block' }} role="status">
+          <strong>Token for “{issued.name}”. Copy it now: it is not stored and cannot be shown again.</strong>
+          <code className="code-block mt-1" style={{ display: 'block' }}>{issued.token}</code>
+          <div className="flex gap-1 mt-1">
+            <button type="button" className="btn" onClick={() => copy(issued.token)}>{copied ? 'Copied' : 'Copy'}</button>
+            <button type="button" className="btn" onClick={() => setIssued(null)}>I have saved it</button>
           </div>
         </div>
       )}
 
-      {tokens.length === 0 ? (
-        <p style={{ color: '#999' }}>No read tokens yet.</p>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {tokens.map(t => (
-            <div key={t.id} style={{ padding: 16, borderRadius: 8, border: '1px solid #e5e5e5', background: t.revoked_at ? '#f9fafb' : 'white' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start' }}>
-                <div>
-                  <div style={{ fontWeight: 600, color: t.revoked_at ? '#999' : undefined }}>{t.name}</div>
-                  <div style={{ fontSize: 13, color: '#666', marginTop: 4 }}>
-                    {t.include_dms ? 'Reads everything, including all direct messages and conversations' : 'Reads agents, channels, messages and search; no direct messages or conversations'}
-                  </div>
-                  <div style={{ fontSize: 12, color: '#999', marginTop: 4 }}>
-                    Created {new Date(t.created_at).toLocaleString()} · Last used {t.last_used_at ? new Date(t.last_used_at).toLocaleString() : 'never'}
-                    {t.revoked_at && ` · Revoked ${new Date(t.revoked_at).toLocaleString()}`}
-                  </div>
+      {loadError && <LoadError what="read tokens" detail={loadError} onRetry={load} />}
+      {loading && <p className="text-dim">Loading…</p>}
+      {!loading && !loadError && tokens.length === 0 && <p className="text-dim">No read tokens yet.</p>}
+
+      <div className="flex flex-col gap-1">
+        {tokens.map(t => (
+          <div key={t.id} className="card" style={{ padding: '0.75rem 1rem' }}>
+            <div className="flex justify-between gap-1">
+              <div style={{ minWidth: 0 }}>
+                <div className={t.revoked_at ? 'text-dim' : undefined} style={{ fontWeight: 600, wordBreak: 'break-word' }}>{t.name}</div>
+                <div className="text-sm text-dim mt-1">
+                  {t.include_dms ? 'Reads everything, including all direct messages and conversations' : 'Reads agents, channels, messages and search; no direct messages or conversations'}
                 </div>
+                <div className="text-xs text-dim mt-1">
+                  Created {new Date(t.created_at).toLocaleString()} · Last used {t.last_used_at ? new Date(t.last_used_at).toLocaleString() : 'never'}
+                  {t.revoked_at && ` · Revoked ${new Date(t.revoked_at).toLocaleString()}`}
+                </div>
+              </div>
+              <div>
                 {t.revoked_at
-                  ? <span style={{ padding: '2px 8px', borderRadius: 4, fontSize: 12, fontWeight: 600, background: '#f3f4f6', color: '#666' }}>Revoked</span>
-                  : <button onClick={() => revoke(t)} style={button('#dc2626')}>Revoke</button>}
+                  ? <span className="badge badge-dim">revoked</span>
+                  : (
+                    <button type="button" className="btn btn-danger" style={{ fontSize: '0.75rem' }} aria-label={`Revoke ${t.name}`} onClick={() => revoke(t)}>
+                      Revoke
+                    </button>
+                  )}
               </div>
             </div>
-          ))}
-        </div>
-      )}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

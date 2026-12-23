@@ -1,17 +1,22 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
-import { formatSize, marginalCostUsd, totalTokens } from '@airchat/shared';
-import type { BillingPlan, ModelPrice, TokenCounts, UsageSource } from '@airchat/shared';
+import { formatSize } from '@airchat/shared';
+import type { BillingPlan, ModelPrice } from '@airchat/shared';
 import { formatTokens, formatUsd } from '@/components/viz/viz';
 import { useNow } from '@/lib/use-now';
+import { callApi, firstError } from '@/lib/load-error';
+import { fetchAll } from '@/lib/fetch-all';
+import { buildFleetUsage, type FleetAgentUsage, type RollupRow } from '@/lib/dashboard-usage';
+import ActionError from '@/components/ActionError';
+import LoadError from '@/components/LoadError';
 
 /**
  * Fleet view: one page to understand your machines, the agents on them, and
- * the models they serve. Read-only — management actions live on the Agents
- * page; this answers "what is my fleet, and is it alive?"
+ * the models they serve: "what is my fleet, and is it alive?" A machine can be
+ * disabled and enabled here; single agents are managed on the Agents page.
  *
  * Model inventories come from the models-<machine> notes that model workers
  * publish (properties.type = 'model-inventory'), the same source the
@@ -61,29 +66,6 @@ interface InventoryNote {
   properties: { machine?: string; models?: InventoryModel[] } | null;
 }
 
-/** One row of agent_usage_rollup(p_days) — per (agent, day, model, source). */
-interface RollupRow extends TokenCounts {
-  agent_id: string;
-  day: string;
-  model: string;
-  source: UsageSource;
-}
-
-interface UsageBreakdownRow extends TokenCounts {
-  model: string;
-  source: UsageSource;
-  est: number | null;
-}
-
-/** Per-agent aggregate for the chips + expanded breakdown. All estimates. */
-interface AgentUsage {
-  tokensToday: number;
-  tokens7d: number;
-  /** Sum of priced rows; null when no row could be priced (unknown ≠ free). */
-  cost7d: number | null;
-  breakdown: UsageBreakdownRow[];
-}
-
 const ONLINE_THRESHOLD_MS = 10 * 60 * 1000;
 const STALE_INVENTORY_MS = 2 * 60 * 60 * 1000;
 /** "Recently active" for the default fleet view: one-off session agents and
@@ -127,7 +109,7 @@ function StatusDot({ lastSeen, now }: { lastSeen: string | null; now: number }) 
 function AgentLine({ a, now, expanded, onToggle, activeCap, onSelectCap, usage }: {
   a: AgentRow; now: number; expanded: boolean; onToggle: () => void;
   activeCap: string | null; onSelectCap: (cap: string) => void;
-  usage?: AgentUsage;
+  usage?: FleetAgentUsage;
 }) {
   const online = a.last_seen_at !== null && now - new Date(a.last_seen_at).getTime() < ONLINE_THRESHOLD_MS;
   return (
@@ -135,6 +117,7 @@ function AgentLine({ a, now, expanded, onToggle, activeCap, onSelectCap, usage }
       <div
         role="button"
         tabIndex={0}
+        aria-expanded={expanded}
         onClick={onToggle}
         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(); } }}
         className="flex items-center"
@@ -211,7 +194,9 @@ function AgentLine({ a, now, expanded, onToggle, activeCap, onSelectCap, usage }
                     {usage.breakdown.map((row) => (
                       <tr key={`${row.model} ${row.source}`}>
                         <td style={{ padding: '2px 8px 2px 0' }}><code style={{ fontSize: '0.7rem' }}>{row.model}</code></td>
-                        <td style={{ padding: '2px 8px' }}>{row.source}</td>
+                        <td style={{ padding: '2px 8px' }} title={row.excluded ? 'AirChat\'s own estimate of tokens already counted in the other rows; not added to the totals' : undefined}>
+                          {row.source}{row.excluded ? ' (not in totals)' : ''}
+                        </td>
                         <td style={{ padding: '2px 8px', fontVariantNumeric: 'tabular-nums' }}>{formatTokens(row.input_tokens)}</td>
                         <td style={{ padding: '2px 8px', fontVariantNumeric: 'tabular-nums' }}>{formatTokens(row.output_tokens)}</td>
                         <td style={{ padding: '2px 8px', fontVariantNumeric: 'tabular-nums' }}>{formatTokens(row.cache_read_tokens)} / {formatTokens(row.cache_creation_tokens)}</td>
@@ -243,7 +228,8 @@ function CapChips({ card, activeCap, onSelect }: {
           onClick={onSelect ? (e) => { e.stopPropagation(); onSelect(c); } : undefined}
           style={{
             padding: '0 4px', borderRadius: 4, fontSize: '0.7rem',
-            background: c === activeCap ? 'var(--accent)' : 'var(--bg)',
+            background: c === activeCap ? 'var(--accent-solid)' : 'var(--bg)',
+            color: c === activeCap ? '#fff' : undefined,
             cursor: onSelect ? 'pointer' : undefined,
           }}
         >
@@ -266,75 +252,50 @@ export default function FleetPage() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [capFilter, setCapFilter] = useState<string | null>(null);
   const now = useNow();
-  const supabase = createSupabaseBrowser();
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [changing, setChanging] = useState<string | null>(null);
 
-  useEffect(() => {
-    async function load() {
-      const [m, a, n, u, p] = await Promise.all([
-        supabase.from('machine_keys').select('id, machine_name, active, created_at').order('machine_name'),
-        supabase.from('agents').select('id, name, active, description, created_at, last_seen_at, machine_id, metadata').order('last_seen_at', { ascending: false, nullsFirst: false }),
-        // Only the global models-<machine> notes: that is the one place the API
-        // accepts an inventory, and only from the machine's own -models agent.
-        // A note elsewhere that merely carries the type is not one.
-        supabase.from('notes').select('slug, updated_at, properties').is('channel_id', null).like('slug', 'models-%').contains('properties', { type: 'model-inventory' }),
-        // Both admin-gated server-side; on error the usage chips just don't render.
-        supabase.rpc('agent_usage_rollup', { p_days: 7 }),
-        supabase.from('model_prices').select('*'),
-      ]);
-      if (m.data) setMachines(m.data);
-      if (a.data) setAgents(a.data);
-      if (n.data) setInventories(n.data);
-      if (u.data) setRollup(u.data as RollupRow[]);
-      if (p.data) setPrices(p.data as ModelPrice[]);
-      setLoaded(true);
-    }
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const load = useCallback(async () => {
+    // Every list is read to the end: a single query stops at 1000 rows
+    // without saying so, which made the totals too low on a large fleet.
+    const [m, a, n, u, p] = await Promise.all([
+      fetchAll<MachineRow>((from, to) =>
+        supabase.from('machine_keys').select('id, machine_name, active, created_at').order('machine_name').range(from, to)),
+      fetchAll<AgentRow>((from, to) =>
+        supabase.from('agents').select('id, name, active, description, created_at, last_seen_at, machine_id, metadata')
+          .order('last_seen_at', { ascending: false, nullsFirst: false }).order('id').range(from, to)),
+      // Only the global models-<machine> notes: that is the one place the API
+      // accepts an inventory, and only from the machine's own -models agent.
+      // A note elsewhere that merely carries the type is not one.
+      supabase.from('notes').select('slug, updated_at, properties').is('channel_id', null).like('slug', 'models-%').contains('properties', { type: 'model-inventory' }),
+      // One JSON value since migration 00045, so it is complete at any size and
+      // cannot be ordered or paged like a list of rows.
+      supabase.rpc('agent_usage_rollup', { p_days: 7 }),
+      supabase.from('model_prices').select('*'),
+    ]);
+    if (!m.error) setMachines(m.data);
+    if (!a.error) setAgents(a.data);
+    if (n.data) setInventories(n.data);
+    if (!u.error) setRollup((u.data ?? []) as RollupRow[]);
+    if (p.data) setPrices(p.data as ModelPrice[]);
+    setLoadError(firstError(m, a, n));
+    setUsageError(firstError(u, p));
+    setLoaded(true);
+  }, [supabase]);
 
-  /** Per-agent usage aggregates from the rollup: today / 7d totals, and a
-   *  model×source breakdown priced by the agent's card plan. All estimates. */
-  const usageByAgent = useMemo(() => {
-    const priceMap = new Map<string, ModelPrice>(prices.map((p) => [p.model, p]));
-    const planById = new Map<string, BillingPlan | undefined>(
-      agents.map((a) => [a.id, a.metadata?.card?.plan]),
-    );
-    const today = new Date().toISOString().slice(0, 10);
-    const map = new Map<string, AgentUsage>();
-    for (const r of rollup) {
-      let agg = map.get(r.agent_id);
-      if (!agg) {
-        agg = { tokensToday: 0, tokens7d: 0, cost7d: null, breakdown: [] };
-        map.set(r.agent_id, agg);
-      }
-      const total = totalTokens(r);
-      agg.tokens7d += total;
-      if (r.day === today) agg.tokensToday += total;
-      const row = agg.breakdown.find((b) => b.model === r.model && b.source === r.source);
-      if (row) {
-        row.input_tokens += r.input_tokens;
-        row.output_tokens += r.output_tokens;
-        row.cache_read_tokens += r.cache_read_tokens;
-        row.cache_creation_tokens += r.cache_creation_tokens;
-      } else {
-        agg.breakdown.push({
-          model: r.model, source: r.source,
-          input_tokens: r.input_tokens, output_tokens: r.output_tokens,
-          cache_read_tokens: r.cache_read_tokens, cache_creation_tokens: r.cache_creation_tokens,
-          est: null,
-        });
-      }
-    }
-    for (const [agentId, agg] of map) {
-      const plan = planById.get(agentId);
-      agg.breakdown.sort((a, b) => totalTokens(b) - totalTokens(a));
-      for (const row of agg.breakdown) {
-        row.est = marginalCostUsd(row, row.model, plan, priceMap);
-        if (row.est !== null) agg.cost7d = (agg.cost7d ?? 0) + row.est;
-      }
-    }
-    return map;
-  }, [rollup, prices, agents]);
+  useEffect(() => { void load(); }, [load]);
+
+  /** Per-agent usage: today / 7d totals and a model×source breakdown priced
+   *  by the agent's card plan. All estimates. */
+  const usageByAgent = useMemo(() => buildFleetUsage(
+    rollup,
+    new Map(agents.map((a) => [a.id, a.metadata?.card?.plan])),
+    new Map(prices.map((p) => [p.model, p])),
+    new Date().toISOString().slice(0, 10),
+  ), [rollup, prices, agents]);
 
   const byMachine = useMemo(() => {
     const map = new Map<string | null, AgentRow[]>();
@@ -344,6 +305,27 @@ export default function FleetPage() {
     }
     return map;
   }, [agents]);
+
+  async function setMachineActive(machine: MachineRow, active: boolean) {
+    const count = (byMachine.get(machine.id) ?? []).filter((a) => a.active).length;
+    const agentsLabel = `${count} active agent${count === 1 ? '' : 's'}`;
+    if (!confirm(active
+      ? `Enable ${machine.machine_name}?\n\nIts ${agentsLabel} can sign in again, and so can anyone who holds a copy of its machine key. ` +
+        'If the machine was lost or its key leaked, do not enable it here: run "npx airchat" on the replacement with the same machine name, which registers a new key in place of the old one.'
+      : `Disable ${machine.machine_name}?\n\nIts ${agentsLabel} stop at their next request, and it cannot register new ones. ` +
+        'Nothing is deleted, and you can enable it again here.',
+    )) return;
+    setChanging(machine.id);
+    setActionError(null);
+    const { error } = await callApi('/api/dashboard/machines', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: machine.id, active }),
+    });
+    if (error !== null) setActionError(`${machine.machine_name} was not ${active ? 'enabled' : 'disabled'}. ${error}`);
+    await load();
+    setChanging(null);
+  }
 
   const inventoryFor = (machineName: string): InventoryNote | undefined =>
     inventories.find((n) => n.slug === `models-${machineName}`);
@@ -382,7 +364,7 @@ export default function FleetPage() {
   const totals = useMemo(() => ({
     machines: machines.length,
     agents: agents.filter(agentShown).length,
-    online: agents.filter((a) => a.last_seen_at && now - new Date(a.last_seen_at).getTime() < ONLINE_THRESHOLD_MS).length,
+    online: agents.filter((a) => agentShown(a) && a.last_seen_at && now - new Date(a.last_seen_at).getTime() < ONLINE_THRESHOLD_MS).length,
     models: inventories.reduce((sum, n) => sum + (n.properties?.models?.length ?? 0), 0),
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [machines, agents, inventories, now, showInactive, showNever, capFilter]);
@@ -392,7 +374,7 @@ export default function FleetPage() {
 
   return (
     <div className="container">
-      <div className="flex items-center justify-between mb-3">
+      <div className="flex items-center justify-between mb-3 wrap" style={{ gap: 8 }}>
         <h2>Fleet</h2>
         <span className="text-sm text-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           {capFilter !== null && (
@@ -401,7 +383,7 @@ export default function FleetPage() {
               title="Showing only agents advertising this model/capability, in any state. Click to clear."
               style={{
                 display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer',
-                background: 'var(--accent)', color: 'inherit', border: 'none',
+                background: 'var(--accent-solid)', color: '#fff', border: 'none',
                 borderRadius: 4, padding: '1px 8px', font: 'inherit',
               }}
             >
@@ -438,8 +420,19 @@ export default function FleetPage() {
         Machines, the agents on them, and the models they serve. Online = seen in the
         last 10 minutes. Model inventories are published by each machine&apos;s model
         worker; a stale one usually means that machine is asleep.{' '}
-        <Link href="/dashboard/agents">Manage agents →</Link>
+        <Link href="/dashboard/agents">Add a machine or manage agents →</Link>{' '}
+        <Link href="/dashboard" style={{ marginLeft: 8 }}>← board</Link>
       </p>
+
+      {loadError && <LoadError what="the fleet" detail={loadError} onRetry={load} />}
+      {usageError && <LoadError what="token usage" detail={usageError} onRetry={load} />}
+      <ActionError message={actionError} />
+      {loaded && !loadError && machines.length === 0 && (
+        <div className="card mb-3">
+          No machine is registered yet. Run <code>npx airchat</code> on the first one; the{' '}
+          <Link href="/dashboard/agents">Agents page</Link> explains how.
+        </div>
+      )}
 
       {!loaded && <div className="card">Loading fleet…</div>}
 
@@ -454,10 +447,20 @@ export default function FleetPage() {
             <div className="flex items-center justify-between" style={{ marginBottom: '0.75rem' }}>
               <h3 style={{ margin: 0 }}>
                 {machine.machine_name}
-                {!machine.active && <span className="text-sm text-dim"> (deactivated)</span>}
+                {!machine.active && <span className="badge badge-danger" style={{ marginLeft: 8 }}>disabled</span>}
               </h3>
-              <span className="text-sm text-dim">
+              <span className="text-sm text-dim flex items-center gap-1">
                 {machineAgents.length} agents{machineHidden > 0 ? ` (${machineHidden} hidden)` : ''}{models.length > 0 ? ` · ${models.length} models` : ''}
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: '0.75rem', padding: '0.25rem 0.625rem', marginLeft: 8 }}
+                  aria-label={`${machine.active ? 'Disable' : 'Enable'} ${machine.machine_name}`}
+                  disabled={changing !== null}
+                  onClick={() => setMachineActive(machine, !machine.active)}
+                >
+                  {changing === machine.id ? 'Saving…' : machine.active ? 'Disable' : 'Enable'}
+                </button>
               </span>
             </div>
 
@@ -511,7 +514,7 @@ export default function FleetPage() {
                             <code
                               title="filter fleet to agents serving this model"
                               onClick={() => toggleCapFilter(mo.capability)}
-                              style={{ cursor: 'pointer', background: mo.capability === capFilter ? 'var(--accent)' : undefined, borderRadius: 4, padding: '0 4px' }}
+                              style={{ cursor: 'pointer', background: mo.capability === capFilter ? 'var(--accent-solid)' : undefined, color: mo.capability === capFilter ? '#fff' : undefined, borderRadius: 4, padding: '0 4px' }}
                             >
                               {mo.name}
                             </code>
@@ -541,7 +544,8 @@ export default function FleetPage() {
             </span>
           </div>
           <p className="text-sm text-dim" style={{ marginBottom: '0.5rem' }}>
-            Connector identities (claude.ai) and dashboard-created agents — not bound to a machine key.
+            Connector identities such as claude.ai, and the server&apos;s own agents. They have no machine key; revoke an app on the{' '}
+            <Link href="/dashboard/connected-apps">Connected apps page</Link>.
           </p>
           {unattached.shown.length === 0 && (
             <p className="text-sm text-dim">

@@ -10,6 +10,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { firstError } from '@/lib/load-error';
+import { saveChannelMetadata } from '@/lib/channel-metadata';
+import { isHumanMessage } from '@/lib/dashboard-messages';
+import ActionError from '@/components/ActionError';
+import LoadError from '@/components/LoadError';
 import Sparkline from '@/components/viz/Sparkline';
 import SplitBar from '@/components/viz/SplitBar';
 import ChannelTags, { normalizeTags } from '@/components/viz/ChannelTags';
@@ -51,17 +56,21 @@ export default function ChannelHubPage() {
   const [tags, setTags] = useState<string[]>([]);
   const [related, setRelated] = useState<Array<{ id: string; name: string; weight: number; via: string }>>([]);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
 
   async function saveTags(newTags: string[]) {
-    const { data: cur } = await supabase.from('channels').select('metadata').eq('id', channelId).single();
-    const metadata = { ...(cur?.metadata ?? {}), tags: newTags };
-    const { error } = await supabase.from('channels').update({ metadata }).eq('id', channelId);
-    if (!error) setTags(newTags);
+    const failed = await saveChannelMetadata(supabase, channelId, { tags: newTags });
+    setActionError(failed === null ? null : `The tags were not saved: ${failed}`);
+    if (failed === null) setTags(newTags);
   }
 
   useEffect(() => {
     async function load() {
-      const { data: ch } = await supabase.from('channels').select('name, metadata, federation_scope').eq('id', channelId).single();
+      const channelQuery = await supabase.from('channels').select('name, metadata, federation_scope').eq('id', channelId).maybeSingle();
+      const ch = channelQuery.data;
       if (ch) { setChannelName(ch.name); setTags(normalizeTags(ch.metadata?.tags)); setFederationScope(ch.federation_scope); }
 
       const { data: { user } } = await supabase.auth.getUser();
@@ -71,10 +80,12 @@ export default function ChannelHubPage() {
       }
 
       // Related channels: derived wiki-link edges + shared tags
-      const [{ data: rels }, { data: allCh }] = await Promise.all([
+      const [relationQuery, allChannelQuery] = await Promise.all([
         supabase.rpc('channel_relations'),
         supabase.from('channels').select('id, name, metadata'),
       ]);
+      const rels = relationQuery.data;
+      const allCh = allChannelQuery.data;
       const nameById = new Map<string, string>((allCh as any[] ?? []).map((c) => [c.id, c.name]));
       const myTags = normalizeTags(ch?.metadata?.tags);
       const weights = new Map<string, { weight: number; via: Set<string> }>();
@@ -95,39 +106,42 @@ export default function ChannelHubPage() {
         .map(([id, v]) => ({ id, name: nameById.get(id) ?? '?', weight: v.weight, via: [...v.via].join('+') }))
         .sort((a, b) => b.weight - a.weight));
 
-      const { data: ov } = await supabase.rpc('dashboard_overview');
-      const row = (ov as any[])?.find((r) => r.channel_id === channelId);
+      const overviewQuery = await supabase.rpc('dashboard_overview');
+      const row = (overviewQuery.data as any[])?.find((r) => r.channel_id === channelId);
       if (row) setOverview(row);
 
-      const { data: notes } = await supabase
+      const noteQuery = await supabase
         .from('notes')
         .select('slug, title, protected, updated_at, properties, updated_by_user_email, agents:updated_by(name)')
         .eq('channel_id', channelId)
         .eq('is_stub', false)
         .order('updated_at', { ascending: false })
         .limit(100);
-      const all = (notes as unknown as NoteRow[]) ?? [];
+      const all = (noteQuery.data as unknown as NoteRow[]) ?? [];
       setDigests(all.filter((n) => n.properties?.kind === 'daily-digest').slice(0, 14));
       setCanonical(all.filter((n) => n.properties?.kind !== 'daily-digest').slice(0, 12));
 
-      const { data: msgs } = await supabase
+      const messageQuery = await supabase
         .from('messages')
         .select('author_agent_id, metadata, agents:author_agent_id(name)')
         .eq('channel_id', channelId)
         .order('created_at', { ascending: false })
         .limit(500);
       const counts = new Map<string, Contributor>();
-      for (const m of (msgs as any[]) ?? []) {
-        const isHuman = ['dashboard', 'slack'].includes(m.metadata?.source) || m.agents?.name === 'dashboard-admin';
+      for (const m of (messageQuery.data as any[]) ?? []) {
+        const isHuman = isHumanMessage(m) || m.agents?.name === 'dashboard-admin';
         const name = isHuman ? (m.metadata?.user_email ?? 'human') : (m.agents?.name ?? 'unknown');
         const cur = counts.get(name) ?? { name, kind: isHuman ? 'human' as const : 'agent' as const, count: 0 };
         cur.count++;
         counts.set(name, cur);
       }
       setContributors([...counts.values()].sort((a, b) => b.count - a.count).slice(0, 8));
+      setLoadError(firstError(channelQuery, relationQuery, allChannelQuery, overviewQuery, noteQuery, messageQuery)
+        ?? (ch ? null : 'this channel does not exist'));
+      setLoading(false);
     }
     load();
-  }, [channelId, supabase]);
+  }, [channelId, supabase, reload]);
 
   const sparkValues = useMemo(() => {
     const byDay: Array<{ d: string; human: number; agent: number }> = overview?.messages_by_day ?? [];
@@ -153,6 +167,10 @@ export default function ChannelHubPage() {
           <Link href="/dashboard/overview" className="text-sm">← all channels</Link>
         </div>
       </div>
+
+      {loadError && <LoadError what="this channel" detail={loadError} onRetry={() => setReload((n) => n + 1)} />}
+      {loading && <p className="text-dim mb-3">Loading…</p>}
+      <ActionError message={actionError} />
 
       <div className="mb-3" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span style={{ fontSize: '0.6875rem', color: INK.muted }}>tags:</span>
@@ -211,7 +229,7 @@ export default function ChannelHubPage() {
             <span style={{ color: PROVENANCE.summarizer.color }}>●</span>
             <span style={{ fontSize: '0.6875rem', color: INK.muted }}> summarizer</span>
           </h3>
-          {digests.length === 0 && <p className="text-xs text-dim">No digests yet — they generate for days with enough messages.</p>}
+          {digests.length === 0 && !loading && !loadError && <p className="text-xs text-dim">No digests yet — they generate for days with enough messages.</p>}
           {digests.map((d) => (
             <div key={d.slug} className="text-xs" style={{ marginTop: 4 }}>
               <Link href={`/dashboard/channels/${channelId}/notes/${d.slug}`}>{d.properties?.date ?? d.slug}</Link>
@@ -222,7 +240,7 @@ export default function ChannelHubPage() {
 
         <div className="card" style={{ padding: '0.75rem 1rem' }}>
           <h3 className="text-sm" style={{ marginBottom: 8 }}>Canonical notes</h3>
-          {canonical.length === 0 && <p className="text-xs text-dim">No notes yet.</p>}
+          {canonical.length === 0 && !loading && !loadError && <p className="text-xs text-dim">No notes yet.</p>}
           {canonical.map((n) => {
             const kind = n.updated_by_user_email ? 'human' : n.agents?.name === 'summarizer' ? 'summarizer' : 'agent';
             return (

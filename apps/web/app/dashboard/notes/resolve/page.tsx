@@ -10,6 +10,8 @@ import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { queryError } from '@/lib/load-error';
+import LoadError from '@/components/LoadError';
 
 function ResolveInner() {
   const router = useRouter();
@@ -17,6 +19,7 @@ function ResolveInner() {
   const scope = searchParams.get('scope') ?? 'global';
   const slug = searchParams.get('slug') ?? '';
   const [status, setStatus] = useState<'loading' | 'not_found'>('loading');
+  const [error, setError] = useState<string | null>(null);
   const supabase = createSupabaseBrowser();
 
   useEffect(() => {
@@ -33,11 +36,14 @@ function ResolveInner() {
         return;
       }
 
-      const { data: ch } = await supabase
+      const result = await supabase
         .from('channels')
         .select('id')
         .eq('name', scope)
-        .single();
+        .maybeSingle();
+      setError(queryError(result));
+      if (result.error) return;
+      const ch = result.data;
       if (!ch) {
         setStatus('not_found');
         return;
@@ -49,7 +55,9 @@ function ResolveInner() {
 
   return (
     <div className="container">
-      {status === 'loading' ? (
+      {error ? (
+        <LoadError what={`${scope}/${slug}`} detail={error} />
+      ) : status === 'loading' ? (
         <p className="text-dim">Resolving {scope}/{slug}…</p>
       ) : (
         <>

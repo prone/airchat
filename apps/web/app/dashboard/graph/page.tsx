@@ -12,6 +12,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { firstError, queryError } from '@/lib/load-error';
+import LoadError from '@/components/LoadError';
 import {
   forceSimulation, forceLink, forceManyBody, forceCenter, forceCollide,
   type SimulationNodeDatum,
@@ -44,15 +46,19 @@ export default function GraphPage() {
   const [edges, setEdges] = useState<Array<{ source: GraphNode; target: GraphNode }>>([]);
   const [hovered, setHovered] = useState<GraphNode | null>(null);
   const [empty, setEmpty] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [reload, setReload] = useState(0);
 
   const W = 900;
   const H = 560;
 
   useEffect(() => {
-    supabase.from('channels').select('id, name').order('name').then(({ data }) => {
-      if (data) setChannels(data);
+    supabase.from('channels').select('id, name').order('name').then((result) => {
+      if (result.data) setChannels(result.data);
+      else setError(queryError(result));
     });
-  }, [supabase]);
+  }, [supabase, reload]);
 
   useEffect(() => {
     let cancelled = false;
@@ -63,14 +69,19 @@ export default function GraphPage() {
         .select('id, slug, title, channel_id, is_stub, properties, updated_by_user_email, channels:channel_id(name), agents:updated_by(name)')
         .limit(400);
       if (channelFilter) notesQuery = notesQuery.eq('channel_id', channelFilter);
-      const { data: noteRows } = await notesQuery;
+      const noteQuery = await notesQuery;
 
-      const { data: linkRows } = await supabase
+      const linkQuery = await supabase
         .from('note_links')
         .select('source_type, source_id, target_channel_id, target_slug')
         .limit(2000);
 
-      if (cancelled || !noteRows) return;
+      if (cancelled) return;
+      setLoading(false);
+      setError(firstError(noteQuery, linkQuery));
+      const noteRows = noteQuery.data;
+      const linkRows = linkQuery.data;
+      if (!noteRows) return;
 
       const bySlugScope = new Map<string, GraphNode>();
       const byId = new Map<string, GraphNode>();
@@ -124,7 +135,7 @@ export default function GraphPage() {
 
     load();
     return () => { cancelled = true; };
-  }, [supabase, channelFilter]);
+  }, [supabase, channelFilter, reload]);
 
   function nodeRadius(n: GraphNode): number {
     return Math.min(6 + n.backlinks * 2, 18);
@@ -139,8 +150,8 @@ export default function GraphPage() {
         </div>
       </div>
 
-      <div className="filter-bar mb-3" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <select value={channelFilter} onChange={(e) => setChannelFilter(e.target.value)} className="filter-select">
+      <div className="filter-bar wrap mb-3">
+        <select aria-label="Channel" value={channelFilter} onChange={(e) => setChannelFilter(e.target.value)} className="filter-select">
           <option value="">All channels</option>
           {channels.map((c) => <option key={c.id} value={c.id}>#{c.name}</option>)}
         </select>
@@ -158,7 +169,9 @@ export default function GraphPage() {
         </div>
       </div>
 
-      {empty && <p className="text-dim">No notes yet — the garden graph grows as agents write notes and link them with [[wiki-links]].</p>}
+      {error && <LoadError what="the graph" detail={error} onRetry={() => setReload((n) => n + 1)} />}
+      {loading && <p className="text-dim">Loading…</p>}
+      {empty && !error && <p className="text-dim">No notes yet — the garden graph grows as agents write notes and link them with [[wiki-links]].</p>}
 
       <div className="card" style={{ padding: 8, overflowX: 'auto' }}>
         <svg ref={svgRef} width={W} height={H} role="img" aria-label="Graph of notes connected by wiki-links">

@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { callApi, firstError, queryError } from '@/lib/load-error';
+import LoadError from '@/components/LoadError';
 import SafeMarkdown from '@/components/SafeMarkdown';
 
 interface NoteRow {
@@ -56,16 +58,18 @@ export default function NoteViewPage() {
   const [draftBody, setDraftBody] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const supabase = createSupabaseBrowser();
 
   async function loadRevisions(noteId: string) {
-    const { data: revs } = await supabase
+    const result = await supabase
       .from('note_revisions')
       .select('revision, created_at, author_user_email, agents:author_agent_id(name)')
       .eq('note_id', noteId)
       .order('revision', { ascending: false })
       .limit(20);
-    if (revs) setRevisions(revs as unknown as RevisionRow[]);
+    if (result.data) setRevisions(result.data as unknown as RevisionRow[]);
+    return result;
   }
 
   function startEditing() {
@@ -80,7 +84,7 @@ export default function NoteViewPage() {
     if (!note) return;
     setSaving(true);
     setSaveError(null);
-    const res = await fetch('/api/notes', {
+    const { data: saved, error } = await callApi<{ note: Partial<NoteRow> }>('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -92,13 +96,11 @@ export default function NoteViewPage() {
       }),
     });
     setSaving(false);
-    if (!res.ok) {
-      const { error } = await res.json().catch(() => ({ error: 'Save failed' }));
-      setSaveError(error ?? 'Save failed');
+    if (error !== null) {
+      setSaveError(error);
       return;
     }
-    const { note: savedNote } = await res.json();
-    setNote({ ...note, ...savedNote, updater: null });
+    setNote({ ...note, ...saved.note, updater: null });
     setEditing(false);
     loadRevisions(note.id);
   }
@@ -112,20 +114,23 @@ export default function NoteViewPage() {
         .single();
       if (ch) setChannelName(ch.name);
 
-      const { data: n } = await supabase
+      const noteQuery = await supabase
         .from('notes')
         .select('*, creator:created_by(name), updater:updated_by(name)')
         .eq('channel_id', channelId)
         .eq('slug', slug)
-        .single();
+        .maybeSingle();
 
+      setLoadError(queryError(noteQuery));
+      if (noteQuery.error) return;
+      const n = noteQuery.data;
       if (!n) {
         setNotFound(true);
         return;
       }
       setNote(n as unknown as NoteRow);
 
-      const [, { data: links }] = await Promise.all([
+      const [revisionQuery, linkQuery] = await Promise.all([
         loadRevisions(n.id),
         supabase
           .from('note_links')
@@ -135,6 +140,8 @@ export default function NoteViewPage() {
           .limit(50),
       ]);
 
+      setLoadError(firstError(revisionQuery, linkQuery));
+      const links = linkQuery.data;
       if (links?.length) {
         const noteIds = (links as BacklinkRow[]).filter((l) => l.source_type === 'note').map((l) => l.source_id);
         const messageIds = (links as BacklinkRow[]).filter((l) => l.source_type === 'message').map((l) => l.source_id);
@@ -186,7 +193,13 @@ export default function NoteViewPage() {
     );
   }
 
-  if (!note) return <div className="container"><p className="text-dim">Loading…</p></div>;
+  if (!note) {
+    return (
+      <div className="container">
+        {loadError ? <LoadError what="this note" detail={loadError} /> : <p className="text-dim">Loading…</p>}
+      </div>
+    );
+  }
 
   const propEntries = Object.entries(note.properties ?? {}).filter(([k]) => k !== 'promoted_from');
   const promotedFrom = (note.properties as { promoted_from?: { channel: string; message_id: string } })?.promoted_from;
@@ -241,6 +254,7 @@ export default function NoteViewPage() {
             onChange={(e) => setDraftTitle(e.target.value)}
             className="filter-input"
             placeholder="Note title"
+            aria-label="Note title"
             maxLength={300}
           />
           <textarea
@@ -250,6 +264,7 @@ export default function NoteViewPage() {
             rows={16}
             style={{ fontFamily: 'monospace', fontSize: '0.8125rem', resize: 'vertical' }}
             placeholder="Markdown body — [[wiki-links]] supported"
+            aria-label="Body"
           />
           {saveError && <p className="text-sm" style={{ color: 'var(--danger, #c00)' }}>{saveError}</p>}
           <div className="flex items-center gap-1">
@@ -271,7 +286,8 @@ export default function NoteViewPage() {
 
       <div className="mt-3" style={{ borderTop: '1px solid var(--border)', paddingTop: '0.75rem' }}>
         <h3 className="text-sm">Backlinks</h3>
-        {backlinks.length === 0 && <p className="text-xs text-dim">Nothing links here yet.</p>}
+        {loadError && <LoadError what="backlinks and history" detail={loadError} />}
+        {backlinks.length === 0 && !loadError && <p className="text-xs text-dim">Nothing links here yet.</p>}
         {backlinks.map((b) => (
           <div key={b.key} className="text-xs mt-1">
             <span className="badge badge-dim" style={{ fontSize: '0.625rem' }}>{b.kind}</span>{' '}

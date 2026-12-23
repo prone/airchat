@@ -15,6 +15,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import { callApi, firstError } from '@/lib/load-error';
+import { saveChannelMetadata } from '@/lib/channel-metadata';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
 import DailyBars from './DailyBars';
 import { estimateTokens, formatTokens, INK } from './viz';
@@ -55,6 +57,7 @@ export default function ChannelSummaryPanel({
   const [projectSummary, setProjectSummary] = useState<SummaryState | null>(null);
   const [busyKind, setBusyKind] = useState<'activity' | 'project' | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [repoEditing, setRepoEditing] = useState(false);
   const [repoDraft, setRepoDraft] = useState('');
   const [totals, setTotals] = useState<{ messages: number; notes: number; lastAt: string | null }>({ messages: 0, notes: 0, lastAt: null });
@@ -67,7 +70,10 @@ export default function ChannelSummaryPanel({
 
   useEffect(() => {
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem(STORAGE_KEY) : null;
+    // Without a saved choice it starts closed on a phone, where it would cover
+    // the messages.
     if (saved !== null) setExpanded(saved === '1');
+    else if (window.matchMedia('(max-width: 768px)').matches) setExpanded(false);
   }, []);
 
   useEffect(() => { setDesc(description); }, [description, channelId]);
@@ -89,6 +95,7 @@ export default function ChannelSummaryPanel({
         supabase.from('messages').select('created_at').eq('channel_id', channelId).order('created_at', { ascending: false }).limit(1).maybeSingle(),
       ]);
       if (cancelled) return;
+      setLoadError(firstError(tl, actNote, projNote, msgCount, noteCount, lastMsg));
       setTimeline((tl.data as TimelineRow[]) ?? []);
       const act = actNote.data as any, proj = projNote.data as any;
       const actState = act ? { body: act.body_md as string, generatedAt: (act.properties?.generated_at as string) ?? null } : null;
@@ -124,34 +131,33 @@ export default function ChannelSummaryPanel({
   async function requestSummary(kind: 'activity' | 'project') {
     setBusyKind(kind);
     setSummaryError(null);
-    const res = await fetch('/api/channels/summarize', {
+    const { data, error } = await callApi<{ summary: { body_md: string; generated_at: string } }>('/api/channels/summarize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ channel_id: channelId, kind }),
     });
     setBusyKind(null);
-    if (!res.ok) {
-      const { error } = await res.json().catch(() => ({ error: 'Request failed' }));
-      setSummaryError(`${kind}: ${error ?? 'Request failed'}`);
+    if (error !== null) {
+      setSummaryError(`${kind}: ${error}`);
       return;
     }
-    const { summary: s } = await res.json();
+    const s = data.summary;
     const next = { body: s.body_md, generatedAt: s.generated_at };
     if (kind === 'project') setProjectSummary(next); else setSummary(next);
   }
 
   async function saveRepo() {
     const repo = repoDraft.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '') || null;
-    const { data: cur } = await supabase.from('channels').select('metadata').eq('id', channelId).single();
-    const metadata = { ...(cur?.metadata ?? {}), github_repo: repo };
-    const { error } = await supabase.from('channels').update({ metadata }).eq('id', channelId);
-    if (!error) { setRepoEditing(false); onRepoSaved?.(repo); }
+    const failed = await saveChannelMetadata(supabase, channelId, { github_repo: repo });
+    setSummaryError(failed === null ? null : `The repo was not saved: ${failed}`);
+    if (failed === null) { setRepoEditing(false); onRepoSaved?.(repo); }
   }
 
   async function saveDescription() {
     setSavingDesc(true);
     const { error } = await supabase.from('channels').update({ description: draft.trim() || null }).eq('id', channelId);
     setSavingDesc(false);
+    setSummaryError(error ? `The description was not saved: ${error.message}` : null);
     if (!error) { setDesc(draft.trim() || null); setEditing(false); onDescriptionSaved?.(draft.trim()); }
   }
 
@@ -177,17 +183,20 @@ export default function ChannelSummaryPanel({
     <div className="card" style={{ margin: '0.75rem 1.5rem 0', padding: 0 }}>
       <button
         onClick={toggle}
+        aria-expanded={expanded}
         style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '0.5rem 0.875rem', background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', textAlign: 'left' }}
       >
         <span style={{ color: INK.muted }}>{expanded ? '▾' : '▸'}</span>
         <strong style={{ fontSize: '0.8125rem' }}>Channel summary</strong>
         <span style={{ fontSize: '0.6875rem', color: INK.muted }}>
-          · {totals.messages.toLocaleString()} msgs · {agentCount} agents · last activity {lastAgo}
+          {loadError
+            ? '· could not load'
+            : `· ${totals.messages.toLocaleString()} msgs · ${agentCount} agents · last activity ${lastAgo}`}
         </span>
       </button>
 
       {expanded && (
-        <div style={{ padding: '0 0.875rem 0.875rem', display: 'grid', gap: 12, gridTemplateColumns: 'minmax(240px, 1fr) minmax(280px, 1.4fr)' }}>
+        <div className="summary-grid" style={{ padding: '0 0.875rem 0.875rem', display: 'grid', gap: 12, gridTemplateColumns: 'minmax(240px, 1fr) minmax(280px, 1.4fr)' }}>
           {/* Left: summary + metrics */}
           <div>
             <div style={{ fontSize: '0.6875rem', color: INK.muted, marginBottom: 4 }}>About this channel</div>
@@ -239,7 +248,7 @@ export default function ChannelSummaryPanel({
               channelId={channelId}
             />
 
-            {summaryError && <p className="text-xs" style={{ margin: '4px 0 0', color: '#e66767' }}>{summaryError}</p>}
+            {summaryError && <p className="text-xs" style={{ margin: '4px 0 0', color: 'var(--danger)' }} role="alert">{summaryError}</p>}
 
             {/* Repos & tasks referenced in this channel */}
             {(detectedRepos.length > 0 || detectedTasks.length > 0 || isAdmin) && (
