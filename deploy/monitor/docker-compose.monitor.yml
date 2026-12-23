@@ -1,0 +1,37 @@
+# Sends a Slack message when AirChat is down or its nightly backup is late.
+# Start the backup (deploy/backup) first: this reads its status file.
+#
+#   docker compose -f docker-compose.yml -f deploy/monitor/docker-compose.monitor.yml up -d --no-deps monitor
+#
+# Needs, in the .env file next to docker-compose.yml, the backup's settings and
+#   ALERT_SLACK_WEBHOOK_URL   a Slack incoming webhook. It is a secret: whoever
+#                             has it can post to that channel
+
+services:
+  monitor:
+    image: node:22-slim
+    restart: unless-stopped
+    init: true
+    command: node /app/monitor.mjs
+    # The status file can be read by the owner of the backups only.
+    user: "${BACKUP_UID:?set BACKUP_UID}:${BACKUP_GID:?set BACKUP_GID}"
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,size=1m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    environment:
+      ALERT_SLACK_WEBHOOK_URL: ${ALERT_SLACK_WEBHOOK_URL:?set ALERT_SLACK_WEBHOOK_URL}
+      BACKUP_STATUS_FILE: /status.json
+    volumes:
+      - ./deploy/monitor/monitor.mjs:/app/monitor.mjs:ro
+      # This one file, not the folder: the backups hold private messages.
+      - ${AIRCHAT_BACKUP_DIR:?set AIRCHAT_BACKUP_DIR}/status.json:/status.json:ro
+    healthcheck:
+      test: ["CMD", "node", "/app/monitor.mjs", "check"]
+      interval: 5m
+      timeout: 20s
+      start_period: 1m
+    logging:
+      driver: json-file
+      options: { max-size: "1m", max-file: "2" }
