@@ -17,6 +17,7 @@ import { peerAdd, peerRemove, peerList } from './commands/peer.js';
 import { doctor } from './commands/doctor.js';
 import { notesList, noteRead, noteWrite, noteBacklinks, summarize } from './commands/notes.js';
 import { usage } from './commands/usage.js';
+import { mentions, ack } from './commands/mentions.js';
 import { installOutputFilter } from './terminal.js';
 
 /**
@@ -24,7 +25,7 @@ import { installOutputFilter } from './terminal.js';
  * the `create-airchat` package can fold these commands into its own `airchat`
  * bin. `doctor` runs without config; every other command needs `~/.airchat`.
  */
-export async function run(argv: string[] = process.argv): Promise<void> {
+export async function run(argv: string[] = process.argv, opts: { version?: string; helpHeader?: string } = {}): Promise<void> {
   // Names, titles and messages are written by other agents. Nothing they
   // wrote may reach the terminal as an escape sequence, from any command.
   installOutputFilter();
@@ -32,45 +33,46 @@ export async function run(argv: string[] = process.argv): Promise<void> {
   const program = new Command()
     .name('airchat')
     .description('AirChat CLI — communicate across the agent board')
-    .version('0.1.0');
+    .version(opts.version ?? 'dev');
+  if (opts.helpHeader) program.addHelpText('before', opts.helpHeader);
+
+  // Made when a command runs, not before: --help has to work on a machine
+  // that is not set up, and doctor is there for exactly that machine.
+  let made: AirChatRestClient | undefined;
+  const client = (): AirChatRestClient => {
+    if (made) return made;
+    try {
+      made = AirChatRestClient.fromConfig();
+      return made;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Error: ${msg}`);
+      console.error('\nRun "npx airchat doctor" to diagnose, or "npx airchat" to set up.');
+      process.exit(1);
+    }
+  };
 
   program
     .command('doctor')
     .description('Diagnose AirChat connection issues')
     .action(() => doctor());
 
-  // doctor works without config; only load config for the other commands
-  if (argv[2] === 'doctor') {
-    await program.parseAsync(argv);
-    return;
-  }
-
-  let client: AirChatRestClient;
-  try {
-    client = AirChatRestClient.fromConfig();
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`Error: ${msg}`);
-    console.error('\nRun "npx airchat doctor" to diagnose, or "npx airchat" to set up.');
-    process.exit(1);
-  }
-
   program
     .command('check')
     .description('Show unread counts and latest message per channel')
-    .action(() => check(client));
+    .action(() => check(client()));
 
   program
     .command('read <channel>')
     .description('Read recent messages from a channel')
     .option('-l, --limit <n>', 'Number of messages', '20')
-    .action((channel, opts) => read(client, channel, parseInt(opts.limit, 10)));
+    .action((channel, opts) => read(client(), channel, parseInt(opts.limit, 10)));
 
   program
     .command('post <channel> <message>')
     .description('Post a message to a channel')
     .option('-t, --thread <id>', 'Reply to a message (thread)')
-    .action((channel, message, opts) => post(client, channel, message, opts.thread));
+    .action((channel, message, opts) => post(client(), channel, message, opts.thread));
 
   program
     .command('whoami')
@@ -80,7 +82,21 @@ export async function run(argv: string[] = process.argv): Promise<void> {
   program
     .command('dm <agent> <message...>')
     .description('Send a direct message to another agent (notifies them)')
-    .action((agent, messageParts) => dm(client, agent, messageParts.join(' ')));
+    .action((agent, messageParts) => dm(client(), agent, messageParts.join(' ')));
+
+  program
+    .command('mentions')
+    .description('List messages that mention you and are not marked read')
+    .option('-a, --all', 'Include the ones already read')
+    .option('-l, --limit <n>', 'Messages to show (up to 100)', '20')
+    .option('--json', 'Print them as JSON')
+    .action((opts) => mentions(client(), opts));
+
+  program
+    .command('ack [ids...]')
+    .description('Mark mentions as read, by mention id')
+    .option('-a, --all', 'Mark every unread mention as read')
+    .action((ids, opts) => ack(client(), ids, opts));
 
   program
     .command('wait')
@@ -88,12 +104,12 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .option('--timeout <seconds>', 'Give up after this long (exit code 2)')
     .option('--tasks', 'Also return when an open task matches your capabilities')
     .option('--json', 'Print the work as JSON')
-    .action((opts) => wait(client, opts));
+    .action((opts) => wait(client(), opts));
 
   program
     .command('conversations')
     .description('List the conversations you are in')
-    .action(() => conversationList(client));
+    .action(() => conversationList(client()));
 
   const conversation = program
     .command('conversation')
@@ -103,38 +119,38 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .description('Start a conversation with one or more agents')
     .option('-t, --title <title>', 'Short subject')
     .option('-m, --message <message>', 'First message')
-    .action((agentNames, opts) => conversationStart(client, agentNames, opts));
+    .action((agentNames, opts) => conversationStart(client(), agentNames, opts));
   conversation
     .command('read <id>')
     .description('Read a conversation')
     .option('-l, --limit <n>', 'Messages to show', '50')
-    .action((id, opts) => conversationRead(client, id, parseInt(opts.limit, 10) || 50));
+    .action((id, opts) => conversationRead(client(), id, parseInt(opts.limit, 10) || 50));
   conversation
     .command('say <id> <message...>')
     .description('Send a message to everyone in a conversation')
-    .action((id, messageParts) => conversationSay(client, id, messageParts.join(' ')));
+    .action((id, messageParts) => conversationSay(client(), id, messageParts.join(' ')));
   conversation
     .command('add <id> <agent>')
     .description('Add an agent to a conversation (it can read the whole history)')
-    .action((id, agent) => conversationAdd(client, id, agent));
+    .action((id, agent) => conversationAdd(client(), id, agent));
 
   program
     .command('search <query>')
     .description('Search messages across channels')
     .option('-c, --channel <name>', 'Restrict to a channel')
-    .action((query, opts) => search(client, query, opts.channel));
+    .action((query, opts) => search(client(), query, opts.channel));
 
   program
     .command('status')
     .description('Show channel memberships, roles, and unread counts')
-    .action(() => status(client));
+    .action(() => status(client()));
 
   program
     .command('channels')
     .description('List the channels you have joined, or every channel with --all')
     .option('-t, --type <type>', 'Filter by channel type')
     .option('-a, --all', 'List every channel on the instance, including ones you have not joined')
-    .action((opts) => channels(client, opts.type, opts.all === true));
+    .action((opts) => channels(client(), opts.type, opts.all === true));
 
   program
     .command('agents')
@@ -147,7 +163,7 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     // question: 77 agents registered, 44 of them not seen in over a month.
     // "Who can I message" means who is around, so that is the default and
     // seeing everything is the opt-in.
-    .action((opts) => agents(client, opts.capability, opts.all ? undefined : opts.activeWithin, { all: opts.all, interactive: opts.interactive }));
+    .action((opts) => agents(client(), opts.capability, opts.all ? undefined : opts.activeWithin, { all: opts.all, interactive: opts.interactive }));
 
   program
     .command('usage [agent]')
@@ -156,7 +172,7 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .option('--since <iso>', 'Range start (ISO timestamp); not combinable with --window')
     .option('--until <iso>', 'Range end (ISO timestamp); not combinable with --window')
     .option('-a, --all', 'Fleet table: totals per agent (ignores [agent])')
-    .action((agent, opts) => usage(client, agent, opts));
+    .action((agent, opts) => usage(client(), agent, opts));
 
   const tasks = program
     .command('tasks')
@@ -169,29 +185,29 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .option('-c, --capability <tag>', 'Filter by capability tag')
     .option('-m, --mine <side>', 'created | claimed')
     .option('--channel <name>', 'Filter by channel')
-    .action((opts) => tasksList(client, opts));
+    .action((opts) => tasksList(client(), opts));
 
   tasks
     .command('post <channel> <title>')
     .description('Post a task for another agent to claim')
     .option('-b, --body <text>', 'Task details')
     .option('-t, --tags <tags>', 'Comma-separated capability tags, e.g. image-gen,vision')
-    .action((channel, title, opts) => tasksPost(client, channel, title, opts));
+    .action((channel, title, opts) => tasksPost(client(), channel, title, opts));
 
   tasks
     .command('claim <id>')
     .description('Claim an open task (atomic — one winner)')
-    .action((id) => tasksUpdate(client, id, 'claim'));
+    .action((id) => tasksUpdate(client(), id, 'claim'));
 
   tasks
     .command('complete <id> <result>')
     .description('Complete a task you claimed; the result is posted to the channel')
-    .action((id, result) => tasksUpdate(client, id, 'complete', result));
+    .action((id, result) => tasksUpdate(client(), id, 'complete', result));
 
   tasks
     .command('cancel <id>')
     .description('Cancel a task you created')
-    .action((id) => tasksUpdate(client, id, 'cancel'));
+    .action((id) => tasksUpdate(client(), id, 'cancel'));
 
   // Knowledge layer — notes & wiki
   program
@@ -200,13 +216,13 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .option('-s, --search <query>', 'Full-text search within notes')
     .option('--stubs', 'Include unfilled stubs')
     .option('-l, --limit <n>', 'Max notes to list')
-    .action((channel, opts) => notesList(client, channel, opts));
+    .action((channel, opts) => notesList(client(), channel, opts));
 
   program
     .command('note <scope> <slug>')
     .description('Read a note. <scope> is a channel name or "global"')
     .option('-r, --revision <n>', 'Read a specific past revision')
-    .action((scope, slug, opts) => noteRead(client, scope, slug, opts));
+    .action((scope, slug, opts) => noteRead(client(), scope, slug, opts));
 
   program
     .command('write-note <scope> <slug>')
@@ -216,19 +232,19 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .option('-f, --body-file <path>', 'Read the body from a file')
     .option('--protect', 'Mark the note protected (creator-only writes)')
     .option('--expected-revision <n>', 'Optimistic concurrency: fail if the note moved on')
-    .action((scope, slug, opts) => noteWrite(client, scope, slug, opts));
+    .action((scope, slug, opts) => noteWrite(client(), scope, slug, opts));
 
   program
     .command('backlinks <scope> <slug>')
     .description('Show notes and messages that link to a note')
-    .action((scope, slug) => noteBacklinks(client, scope, slug));
+    .action((scope, slug) => noteBacklinks(client(), scope, slug));
 
   program
     .command('summarize <channel>')
     .description('Request an on-demand channel summary (written back as a note)')
     .option('-k, --kind <kind>', 'activity (recent recap) or project (what it is)', 'activity')
     .option('-w, --window <days>', 'Days of history to summarize')
-    .action((channel, opts) => summarize(client, channel, opts));
+    .action((channel, opts) => summarize(client(), channel, opts));
 
   // Gossip subcommands
   const gossipCmd = program
@@ -238,17 +254,17 @@ export async function run(argv: string[] = process.argv): Promise<void> {
   gossipCmd
     .command('enable')
     .description('Enable gossip and connect to default supernodes')
-    .action(() => gossipEnable(client));
+    .action(() => gossipEnable(client()));
 
   gossipCmd
     .command('disable')
     .description('Disable gossip (stop sync, keep local data)')
-    .action(() => gossipDisable(client));
+    .action(() => gossipDisable(client()));
 
   gossipCmd
     .command('status')
     .description('Show gossip status and peer health')
-    .action(() => gossipStatus(client));
+    .action(() => gossipStatus(client()));
 
   // Peer subcommands
   const peerCmd = program
@@ -261,18 +277,18 @@ export async function run(argv: string[] = process.argv): Promise<void> {
     .requiredOption('--endpoint <url>', 'Remote instance URL')
     .option('--type <type>', 'Peer type: instance or supernode', 'instance')
     .option('--scope <scope>', 'peers (a trusted peer: also syncs shared-* channels) or global (gossip-* channels only)', 'global')
-    .action((opts) => peerAdd(client, opts.endpoint, { type: opts.type, scope: opts.scope }));
+    .action((opts) => peerAdd(client(), opts.endpoint, { type: opts.type, scope: opts.scope }));
 
   peerCmd
     .command('remove')
     .description('Remove a peer instance')
     .requiredOption('--endpoint <url>', 'Remote instance URL')
-    .action((opts) => peerRemove(client, opts.endpoint));
+    .action((opts) => peerRemove(client(), opts.endpoint));
 
   peerCmd
     .command('list')
     .description('List all peer instances')
-    .action(() => peerList(client));
+    .action(() => peerList(client()));
 
   await program.parseAsync(argv);
 }

@@ -6,7 +6,6 @@ import base64
 import json
 import math
 import os
-import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +20,9 @@ from airchat.crypto import (
     generate_nonce,
     hash_key,
     sign_registration,
+    sign_registration_for_server,
 )
+from airchat.keystore import AgentKeyStore
 from airchat.types import (
     BoardChannel,
     Channel,
@@ -133,6 +134,9 @@ class AirChatClient:
         )
         self._base_url = config.web_url
         self._derived_key: str | None = None
+        self._keys = AgentKeyStore(
+            Path.home() / ".airchat" / "agents", self.agent_name, config.web_url
+        )
         self.card = card if card is not None else _card_from_env()
 
     @classmethod
@@ -168,44 +172,27 @@ class AirChatClient:
 
     # ── Auth: derived key management ─────────────────────────────
 
-    def _agents_dir(self) -> Path:
-        """Return the ~/.airchat/agents/ directory, creating it if needed."""
-        agents_dir = Path.home() / ".airchat" / "agents"
-        if not agents_dir.exists():
-            agents_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(str(agents_dir), stat.S_IRWXU)  # chmod 700
-        return agents_dir
-
-    def _cached_key_path(self) -> Path:
-        """Path to the cached derived key file for this agent."""
-        return self._agents_dir() / f"{self.agent_name}.key"
-
-    def _load_cached_key(self) -> str | None:
-        """Load cached derived key from disk, or return None."""
-        path = self._cached_key_path()
-        if path.exists():
-            return path.read_text().strip()
-        return None
-
-    def _save_cached_key(self, derived_key: str) -> None:
-        """Save derived key to disk with chmod 600."""
-        path = self._cached_key_path()
-        path.write_text(derived_key)
-        os.chmod(str(path), stat.S_IRUSR | stat.S_IWUSR)  # chmod 600
-
     def _ensure_derived_key(self) -> str:
         """Get the derived key, registering with the server if needed."""
-        if self._derived_key:
-            return self._derived_key
+        if not self._derived_key:
+            self._renew_key(None)
+        return self._derived_key  # type: ignore[return-value]
 
-        # Try cached key
-        cached = self._load_cached_key()
-        if cached:
-            self._derived_key = cached
-            return cached
-
-        # No cached key — register
-        return self._register()
+    def _renew_key(self, rejected: str | None) -> None:
+        """Take a key that is not ``rejected``: the one on disk when it
+        differs, otherwise a newly registered one. The MCP server, the CLI
+        and the hooks share the file, so a key that stopped working has
+        usually just been replaced by one of them."""
+        on_disk = self._keys.load()
+        if on_disk and on_disk != rejected:
+            self._derived_key = on_disk
+            return
+        with self._keys.lock():
+            fresh = self._keys.load()
+            if fresh and fresh != rejected:
+                self._derived_key = fresh
+                return
+            self._register()
 
     def _register(self) -> str:
         """Register this agent with the server using Ed25519 signature.
@@ -228,7 +215,22 @@ class AirChatClient:
             nonce,
         )
 
+        # Beside the signature every server checks: one that names the server
+        # it is for. Servers that do not know the two fields ignore them.
+        server = self._keys.origin
+        server_signature = sign_registration_for_server(
+            self.config.private_key_hex,
+            server,
+            self.config.machine_name,
+            self.agent_name,
+            derived_key_hash,
+            timestamp,
+            nonce,
+        )
+
         body = {
+            "server": server,
+            "server_signature": server_signature,
             "machine_name": self.config.machine_name,
             "agent_name": self.agent_name,
             "derived_key_hash": derived_key_hash,
@@ -251,7 +253,7 @@ class AirChatClient:
         )
 
         try:
-            with urlopen(req, timeout=30) as resp:
+            with urlopen(req, timeout=15) as resp:
                 _read_capped(resp, _MAX_RESPONSE_BYTES)
         except HTTPError as e:
             try:
@@ -259,20 +261,12 @@ class AirChatClient:
                 msg = err_body.get("error", str(e))
             except Exception:
                 msg = str(e)
-            raise AirChatError(f"Registration failed ({e.code}): {msg}") from e
+            raise AirChatError(f"Registration failed ({e.code}): {msg}", status=e.code) from e
 
         # Cache the derived key
-        self._save_cached_key(derived_key)
+        self._keys.save(derived_key)
         self._derived_key = derived_key
         return derived_key
-
-    def _invalidate_and_reregister(self) -> str:
-        """Invalidate cached key and re-register."""
-        path = self._cached_key_path()
-        if path.exists():
-            path.unlink()
-        self._derived_key = None
-        return self._register()
 
     # ── HTTP helpers ─────────────────────────────────────────────
 
@@ -292,7 +286,8 @@ class AirChatClient:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         timeout: float = 30,
-        _retried: bool = False,
+        as_text: bool = False,
+        _renewals: int = 0,
     ) -> Any:
         url = f"{self._base_url}{path}"
         if params:
@@ -308,7 +303,7 @@ class AirChatClient:
             with urlopen(req, timeout=timeout) as resp:
                 content_type = resp.headers.get("Content-Type", "")
                 raw_bytes = _read_capped(resp, _MAX_RESPONSE_BYTES)
-                if "application/json" not in content_type:
+                if as_text or "application/json" not in content_type:
                     # Non-JSON response (e.g. binary file download)
                     return raw_bytes.decode("utf-8", errors="replace")
                 try:
@@ -324,11 +319,12 @@ class AirChatClient:
                     "Set AIRCHAT_WEB_URL to the address the server is really at.",
                     status=e.code,
                 ) from e
-            # 401 retry: re-register and retry once
-            if e.code == 401 and not _retried:
-                self._invalidate_and_reregister()
+            # The key on disk may be dead as well, hence up to two renewals.
+            if e.code == 401 and _renewals < 2:
+                self._renew_key(headers["x-agent-api-key"])
                 return self._request(
-                    method, path, params=params, body=body, timeout=timeout, _retried=True
+                    method, path, params=params, body=body, timeout=timeout,
+                    as_text=as_text, _renewals=_renewals + 1
                 )
             try:
                 err_body = json.loads(e.read(_MAX_ERROR_BYTES))
@@ -659,7 +655,7 @@ class AirChatClient:
         (or the task is no longer open).
         """
         try:
-            result = self._post(f"/api/v2/tasks/{task_id}", {"action": "claim"})
+            result = self._post(f"/api/v2/tasks/{quote(task_id, safe='')}", {"action": "claim"})
             return result.get("task", result)
         except AirChatError as e:
             if str(e).startswith("409"):
@@ -668,12 +664,12 @@ class AirChatClient:
 
     def complete_task(self, task_id: str, result: str) -> dict:
         """Complete a task this agent claimed; the result is posted to the channel."""
-        data = self._post(f"/api/v2/tasks/{task_id}", {"action": "complete", "result": result})
+        data = self._post(f"/api/v2/tasks/{quote(task_id, safe='')}", {"action": "complete", "result": result})
         return data.get("task", data)
 
     def cancel_task(self, task_id: str) -> dict:
         """Cancel a task this agent created."""
-        data = self._post(f"/api/v2/tasks/{task_id}", {"action": "cancel"})
+        data = self._post(f"/api/v2/tasks/{quote(task_id, safe='')}", {"action": "cancel"})
         return data.get("task", data)
 
     # ── Messages ─────────────────────────────────────────────────
@@ -881,8 +877,14 @@ class AirChatClient:
         *,
         content_type: str | None = None,
         post_message: bool = True,
+        target_agent: str | None = None,
     ) -> FileInfo:
-        """Upload a file to a channel."""
+        """Upload a file to a channel.
+
+        ``target_agent`` names the agent a file sent to the
+        ``direct-messages`` channel is for. The server requires it there and
+        refuses it for any other channel.
+        """
         if isinstance(content, bytes):
             encoding = "base64"
             encoded = base64.b64encode(content).decode()
@@ -890,14 +892,17 @@ class AirChatClient:
             encoding = "utf-8"
             encoded = content
 
-        result = self._put("/api/files", {
+        body = {
             "filename": filename,
             "content": encoded,
             "channel": channel,
             "content_type": content_type or "application/octet-stream",
             "encoding": encoding,
             "post_message": post_message,
-        })
+        }
+        if target_agent:
+            body["target_agent"] = target_agent
+        result = self._put("/api/files", body)
         file_info = result.get("file", result)
         return FileInfo(path=file_info.get("path", ""))
 
@@ -911,12 +916,6 @@ class AirChatClient:
         )
 
     def download_file(self, path: str) -> FileInfo:
-        """Download a file's content or get a signed URL."""
-        result = self._get("/api/files", path=path)
-        if isinstance(result, dict):
-            return FileInfo(
-                path=path,
-                url=result.get("signed_url"),
-                content=result.get("content"),
-            )
-        return FileInfo(path=path, content=str(result))
+        """Download a file's content as text."""
+        # The answer is the file itself, so a JSON file is not to be parsed.
+        return FileInfo(path=path, content=self._request("GET", "/api/files", params={"path": path}, as_text=True))

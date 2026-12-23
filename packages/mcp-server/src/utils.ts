@@ -7,21 +7,8 @@ export function sanitizeError(e: any): string {
   return msg;
 }
 
-export function getProjectName(): string {
-  return process.env.AIRCHAT_PROJECT || process.cwd().split('/').pop() || 'unknown';
-}
-
-export function deriveAgentName(machineName: string): string {
-  const project = getProjectName();
-  // Sanitize: lowercase, replace non-alphanumeric with hyphens, collapse multiples
-  const sanitized = `${machineName}-${project}`
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 100);
-  return sanitized || machineName;
-}
+// The one naming rule, shared with the CLI and the hooks.
+export { deriveAgentName, getProjectName } from '@airchat/shared';
 
 /**
  * True when this server will name its agent after the AirChat install folder

@@ -10,6 +10,8 @@
 //   sess-<id>.calls    tool calls allowed so far in this woken turn
 //   sess-<id>.pending  a message arrived mid-turn; show it after the next tool
 //   sess-<id>.waiter   pid of the process waiting for messages
+//   sess-<id>.agent-<agent id>  a subagent of the user's own turn was seen
+//                      using a tool and has not been seen to stop
 //
 // Two more kinds of file are not per session:
 //
@@ -22,12 +24,19 @@ import {
 } from 'fs';
 import { join } from 'path';
 import { randomBytes } from 'crypto';
+import { spawnSync } from 'child_process';
 import { homedir } from 'os';
 import { cacheDir } from './hook-client.mjs';
-import { hasGateHook } from './wake-lib.mjs';
+import { gateCommands } from './wake-lib.mjs';
 
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 const AUDIT_MAX_BYTES = 1024 * 1024;
+/**
+ * How long after its last tool call a subagent still counts as working. The
+ * note is normally removed when it stops; this is for one whose stop was never
+ * seen. Longer than the longest foreground command (ten minutes).
+ */
+const SUBAGENT_QUIET_MS = 15 * 60 * 1000;
 
 const fileOf = (sessionId, kind) => join(cacheDir, `sess-${sessionId}.${kind}`);
 
@@ -174,21 +183,54 @@ export function toolCalls(sessionId) {
   return /^\d{1,6}$/.test(raw.trim()) ? Number(raw) : Number.MAX_SAFE_INTEGER;
 }
 
+/** Whether a subagent the user started in this session may still be working. */
+export function subagentsBusy(sessionId, now = Date.now()) {
+  try {
+    return readdirSync(cacheDir).some((name) => {
+      if (!name.startsWith(`sess-${sessionId}.agent-`)) return false;
+      try { return now - statSync(join(cacheDir, name)).mtimeMs < SUBAGENT_QUIET_MS; } catch { return false; }
+    });
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Whether Claude Code is set up to run the tool gate in this project: looks in
- * the user's settings and the project's for the PreToolUse hook. A settings
- * source this cannot see (managed settings, a plugin) reads as "no", which
- * only means the session is not woken.
+ * Whether the tool gate really works in this project: 'ok', 'missing' when no
+ * settings file runs it, or 'broken' when one does but it does not refuse.
+ *
+ * Looks in the user's settings and the project's for the PreToolUse hook. A
+ * settings source this cannot see (managed settings, a plugin) reads as
+ * missing, which only means the session is not woken.
+ *
+ * Being named in the settings is not enough. A command that points at a Node
+ * version or a checkout that is gone fails, and Claude Code runs the tool when
+ * the hook fails. So the command is run here the way Claude Code runs it, for
+ * a made-up session marked as woken, and it has to refuse a tool.
  */
-export function gateInstalled(cwd) {
+export function gateState(cwd) {
   const userDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
   const files = [join(userDir, 'settings.json')];
   if (typeof cwd === 'string' && cwd) {
     files.push(join(cwd, '.claude', 'settings.json'), join(cwd, '.claude', 'settings.local.json'));
   }
-  return files.some((file) => {
-    try { return hasGateHook(JSON.parse(readFileSync(file, 'utf-8'))); } catch { return false; }
-  });
+  const commands = new Set(files.flatMap((file) => {
+    try { return gateCommands(JSON.parse(readFileSync(file, 'utf-8'))); } catch { return []; }
+  }));
+  if (!commands.size) return 'missing';
+
+  const probe = `gate-check-${randomBytes(8).toString('hex')}`;
+  if (!setMarker(probe, 'woken', { tier: 'reply', senders: [], at: Date.now() })) return 'broken';
+  try {
+    const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: probe, cwd, tool_name: 'Bash', tool_input: { command: 'true' } });
+    for (const command of commands) {
+      const res = spawnSync(command, { shell: true, input, cwd: cwd || undefined, encoding: 'utf-8', timeout: 8000 });
+      if (/"permissionDecision":"deny"/.test(res.stdout ?? '')) return 'ok';
+    }
+    return 'broken';
+  } finally {
+    clearMarker(probe, 'woken');
+  }
 }
 
 /** One line per wake and per tool decision in a woken turn. Never content. */

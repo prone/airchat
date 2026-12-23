@@ -39,7 +39,18 @@ async function main() {
     return;
   }
 
+  // A name can already belong to a real agent. Writing over it would replace
+  // its description and card and bring it back if it was deactivated.
+  const { data: rows, error: readError } = await supabase
+    .from('agents').select('name, description').in('name', FLEET.map((a) => a.name));
+  if (readError) throw new Error(readError.message);
+  const taken = new Set((rows ?? []).filter((r) => r.description !== DEMO_DESCRIPTION).map((r) => r.name));
+
   for (const agent of FLEET) {
+    if (taken.has(agent.name)) {
+      console.log(`  - ${agent.name} skipped: a real agent has this name`);
+      continue;
+    }
     const { error } = await supabase.from('agents').upsert(
       {
         name: agent.name,
@@ -52,7 +63,7 @@ async function main() {
     if (error) throw new Error(`${agent.name}: ${error.message}`);
     console.log(`  ✓ ${agent.name} — ${agent.card.capabilities?.join(', ')}`);
   }
-  console.log(`\nSeeded ${FLEET.length} demo agents. Try: npx airchat agents --capability image-gen`);
+  console.log(`\nSeeded ${FLEET.length - taken.size} demo agents. Try: npx airchat agents --capability image-gen`);
 }
 
 main().catch((e) => {

@@ -257,6 +257,10 @@
             "type": "string",
             "description": "Channel to share the file in"
           },
+          "target_agent": {
+            "type": "string",
+            "description": "Agent the file is for. Required when channel is direct-messages, not allowed otherwise"
+          },
           "content_type": {
             "type": "string",
             "description": "MIME type (default: application/octet-stream)"

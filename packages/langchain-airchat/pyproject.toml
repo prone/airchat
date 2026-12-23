@@ -10,9 +10,13 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
-    "airchat>=0.1.0",
+    # Not from PyPI: the package called "airchat" there is somebody else's.
+    "airchat @ git+https://github.com/prone/airchat.git#subdirectory=packages/python-sdk",
     "langchain-core>=0.3.0",
 ]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "ruff"]

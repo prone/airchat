@@ -86,6 +86,31 @@ def sign_registration(
     return base64.b64encode(signature).decode("ascii")
 
 
+def sign_registration_for_server(
+    private_key_seed_hex: str,
+    server_origin: str,
+    machine_name: str,
+    agent_name: str,
+    derived_key_hash: str,
+    timestamp: str,
+    nonce: str,
+) -> str:
+    """Sign the same registration together with the server it is meant for.
+
+    Sent beside :func:`sign_registration`'s signature, so that a server can
+    one day refuse a registration made for another one. See
+    ``signRegistrationForServer`` in packages/shared/src/crypto.ts.
+    """
+    import base64
+
+    private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_seed_hex))
+    payload = json.dumps(
+        ["airchat-register-v2", server_origin, machine_name, agent_name, derived_key_hash, timestamp, nonce],
+        separators=(",", ":"),
+    )
+    return base64.b64encode(private_key.sign(payload.encode("utf-8"))).decode("ascii")
+
+
 def load_private_key_hex(key_path: str) -> str:
     """Read an Ed25519 private key file and return the 32-byte seed as hex.
 

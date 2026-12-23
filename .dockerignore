@@ -11,9 +11,11 @@
 **/.turbo
 
 # Never ship secrets or local state into a layer.
-.env
-.env.*
-!.env.example
+# With **/ because a pattern without it matches at the top only, and the
+# dashboard's secrets are in apps/web/.env.local.
+**/.env
+**/.env.*
+!**/.env.example
 **/.claude
 .git
 .github

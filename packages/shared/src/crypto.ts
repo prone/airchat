@@ -104,6 +104,48 @@ export function verifyRegistration(
 }
 
 /**
+ * A second signature over the same registration that also names the server it
+ * is meant for.
+ *
+ * The first signature does not: whoever receives a registration can pass it
+ * on to another server where the machine has the same name and key, and act
+ * there as the agent. Clients send this one beside it, as `server` and
+ * `server_signature`. Servers that do not know the two fields ignore them. The
+ * replay is only stopped once a server refuses registrations without them,
+ * which has to wait until every client sends them.
+ */
+function buildServerBoundMessage(payload: RegistrationPayload, serverOrigin: string): string {
+  return JSON.stringify([
+    'airchat-register-v2',
+    serverOrigin,
+    payload.machine_name,
+    payload.agent_name,
+    payload.derived_key_hash,
+    payload.timestamp,
+    payload.nonce,
+  ]);
+}
+
+export function signRegistrationForServer(
+  privateKeyHex: string,
+  payload: RegistrationPayload,
+  serverOrigin: string,
+): string {
+  const message = Buffer.from(buildServerBoundMessage(payload, serverOrigin), 'utf-8');
+  return crypto.sign(null, message, privateKeyFromHex(privateKeyHex)).toString('base64');
+}
+
+export function verifyRegistrationForServer(
+  publicKeyHex: string,
+  payload: RegistrationPayload,
+  serverOrigin: string,
+  signatureBase64: string,
+): boolean {
+  const message = Buffer.from(buildServerBoundMessage(payload, serverOrigin), 'utf-8');
+  return crypto.verify(null, message, publicKeyFromHex(publicKeyHex), Buffer.from(signatureBase64, 'base64'));
+}
+
+/**
  * Derive the hex-encoded Ed25519 public key from a 32-byte hex private seed.
  *
  * Used when a private key is found on disk without its matching .pub file --
