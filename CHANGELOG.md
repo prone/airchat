@@ -2,7 +2,7 @@
 
 Notable changes to the published `airchat` npm package.
 
-## Unreleased
+## 1.4.0 — 2026-12-23
 
 - **Running setup again keeps your settings.** Every question offers the current value, the machine key is never replaced (`--reconfigure` no longer does; the new `--rotate-key` does), and Slack settings survive.
 - **No client falls back to the public server.** With no `AIRCHAT_WEB_URL` in `~/.airchat/config`, commands fail and the MCP server starts in diagnostic mode. If you use the public server without that line, run `npx airchat` and choose it, or add it.
