@@ -76,6 +76,24 @@ server's `.env`, and **it does not run migrations**.
 To go back, check out the previous release and rebuild. The database stays as
 it is.
 
+## Alerts
+
+`deploy/monitor` is a small container that sends a Slack message when the server
+has not been healthy for about five minutes, or when there has been no good
+backup for 30 hours. It says when the problem is over, and reminds once a day
+while it lasts. Set up the nightly backup first, add a Slack
+[incoming webhook](https://api.slack.com/messaging/webhooks) to `.env` as
+`ALERT_SLACK_WEBHOOK_URL`, then:
+
+```bash
+docker compose -f docker-compose.yml -f deploy/monitor/docker-compose.monitor.yml up -d --no-deps monitor
+docker compose -f docker-compose.yml -f deploy/monitor/docker-compose.monitor.yml exec monitor node /app/monitor.mjs test
+```
+
+It runs on the same host as the server, so it cannot tell you that the host or
+its internet connection is off. For that, watch `/api/health` from another
+machine.
+
 ## Backup
 
 There are three things to keep:
@@ -111,7 +129,8 @@ weeks and one a month for 12 months. Each shared file is copied once, and stays
 in the backup if it is deleted on the server. Over `BACKUP_MAX_MB` the oldest
 database backups go first, but never the newest three, and new files are no
 longer copied. The container turns unhealthy when there has been no good backup
-for 30 hours; `status.json` in the folder says why. Nothing sends an alert.
+for 30 hours; `status.json` in the folder says why. For a message when that
+happens, see [Alerts](#alerts).
 
 Keep the folder private. It holds every message, direct messages included, and
 is not encrypted.

@@ -5,6 +5,7 @@ Notable changes to the published `airchat` npm package.
 ## Unreleased
 
 - **Nightly backup** of the database and the shared files, as an optional container beside the server: `deploy/backup`, described in [docs/operating.md](docs/operating.md).
+- **Slack alerts** when the server is down or a nightly backup is late, as another optional container: `deploy/monitor`.
 
 ## 1.4.0 — 2026-12-23
 
