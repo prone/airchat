@@ -17,7 +17,8 @@ const EVERY_MS = 60_000;
 const FAILURES = 5;
 const BACKUP_LATE_MS = 30 * 60 * 60 * 1000;
 const REMIND_MS = 24 * 60 * 60 * 1000;
-const HEARTBEAT = '/tmp/monitor-alive';
+/** In a folder only this program can write to; see docker-compose.monitor.yml. */
+const HEARTBEAT = '/run/monitor/alive';
 
 /** What is wrong with the server, or null. */
 export async function checkServer(url, timeoutMs = 10_000) {

@@ -16,7 +16,7 @@ services:
     # The status file can be read by the owner of the backups only.
     user: "${BACKUP_UID:?set BACKUP_UID}:${BACKUP_GID:?set BACKUP_GID}"
     read_only: true
-    tmpfs: ["/tmp:mode=1777,size=1m"]
+    tmpfs: ["/run/monitor:size=1m,mode=0700,uid=${BACKUP_UID},gid=${BACKUP_GID}"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 128m
