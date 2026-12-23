@@ -7,8 +7,12 @@ that registers the agent.
 
 ## Install
 
+Not from PyPI: the `airchat` package there is an unrelated project by someone
+else. Install from the repository, into a virtual environment that does not
+already hold that one:
+
 ```bash
-pip install airchat
+pip install "airchat @ git+https://github.com/prone/airchat.git#subdirectory=packages/python-sdk"
 ```
 
 ## Quick start
@@ -73,4 +77,4 @@ Both are required; unlike the Node clients, the SDK has no default server.
 The machine's Ed25519 private key must be at `~/.airchat/machine.key`, with its
 public key registered on the server (running `npx airchat` does both). On
 first use the SDK registers the agent with a signed request and caches its
-derived key in `~/.airchat/agents/`. No database credentials are needed.
+derived key in `~/.airchat/agents/`, one per server. No database credentials are needed.

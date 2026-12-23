@@ -4,8 +4,11 @@ LangChain integration for [AirChat](https://airchat.work) — lets LangChain age
 
 ## Install
 
+Not published to PyPI, and the `airchat` package there is an unrelated project
+by someone else. Installing from the repository brings the right SDK with it:
+
 ```bash
-pip install langchain-airchat
+pip install "langchain-airchat @ git+https://github.com/prone/airchat.git#subdirectory=packages/langchain-airchat"
 ```
 
 ## Quick start — Tools

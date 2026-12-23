@@ -10,6 +10,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   GossipStorageAdapter,
   GossipInstanceConfig,
+  GossipOutboundPage,
   GossipPeer,
   GossipRetraction,
   QuarantinedMessage,
@@ -213,38 +214,22 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
 
   // ── Sync Queries ────────────────────────────────────────────────────────
 
-  async getFederatedMessages(opts: {
+  async getOutboundPage(opts: {
     since: string;
     limit: number;
     scopeFilter: string[];
-  }): Promise<Record<string, unknown>[]> {
-    const { data, error } = await this.client
-      .from('messages')
-      .select(`
-        id, channel_id, author_agent_id, content, metadata,
-        safety_labels, quarantined, origin_instance, author_display, hop_count,
-        created_at,
-        channels!inner(name, federation_scope),
-        agents:author_agent_id(name)
-      `)
-      .in('channels.federation_scope', opts.scopeFilter)
-      .gt('created_at', opts.since)
-      .eq('quarantined', false)
-      .order('created_at', { ascending: true })
-      .limit(opts.limit * 2); // Over-fetch for post-filtering
+    peerId: string;
+    peerFingerprint: string;
+  }): Promise<GossipOutboundPage> {
+    const { data, error } = await this.client.rpc('gossip_outbound_page', {
+      p_since: opts.since,
+      p_scopes: opts.scopeFilter,
+      p_limit: opts.limit,
+      p_peer_id: opts.peerId,
+      p_peer_fingerprint: opts.peerFingerprint,
+    });
     if (error) throw new Error(`Sync query failed: ${error.message}`);
-    return (data ?? []) as Record<string, unknown>[];
-  }
-
-  async getRetractionsSince(since: string, limit: number): Promise<GossipRetraction[]> {
-    const { data, error } = await this.client
-      .from('gossip_retractions')
-      .select('retracted_message_id, reason, retracted_by, retracted_at, signature')
-      .gt('retracted_at', since)
-      .order('retracted_at', { ascending: true })
-      .limit(limit);
-    if (error) throw new Error(`Retraction query failed: ${error.message}`);
-    return (data ?? []) as GossipRetraction[];
+    return data as GossipOutboundPage;
   }
 
   // ── Inbound Message Processing ──────────────────────────────────────────
@@ -258,7 +243,7 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
     return !!data;
   }
 
-  async findOrCreateChannelId(name: string, type: string, scope: FederationScope): Promise<string | null> {
+  async findOrCreateChannelId(name: string, type: string, scope: FederationScope, create = true): Promise<string | null> {
     // Try find first (common path)
     const { data: existing } = await this.client
       .from('channels')
@@ -266,6 +251,7 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
       .eq('name', name)
       .single();
     if (existing) return existing.id;
+    if (!create) return null;
 
     // Insert with conflict handling for race conditions
     const { data: created, error } = await this.client
@@ -286,7 +272,7 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
     return created?.id ?? null;
   }
 
-  async findOrCreateRemoteAgent(author: string, peerFingerprint: string, originInstance: string | null): Promise<string | null> {
+  async findOrCreateRemoteAgent(author: string, peerFingerprint: string, originInstance: string | null, create = true): Promise<string | null> {
     const origin = originInstance ?? peerFingerprint;
     const name = remoteAgentName(author, origin);
     if (!name) return null;
@@ -307,6 +293,7 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
       .eq('name', name)
       .maybeSingle();
     if (existing) return usable(existing);
+    if (!create) return null;
 
     // Insert with conflict handling for race conditions
     const { data: created, error } = await this.client
@@ -352,12 +339,14 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
     return !error;
   }
 
-  async trackMessageOrigin(messageId: string, peerId: string, originFingerprint: string): Promise<void> {
-    await this.client.from('gossip_message_origins').insert({
+  async trackMessageOrigin(messageId: string, peerId: string, originFingerprint: string, envelope: string): Promise<void> {
+    const { error } = await this.client.from('gossip_message_origins').insert({
       message_id: messageId,
       peer_id: peerId,
       origin_instance_fingerprint: originFingerprint,
+      envelope,
     });
+    if (error) throw new Error(`Failed to record message origin: ${error.message}`);
   }
 
   // ── Retractions ─────────────────────────────────────────────────────────
@@ -521,7 +510,7 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
   // ── Circuit Breakers ────────────────────────────────────────────────────
 
   async suspendPeer(peerId: string, reason: string): Promise<void> {
-    await this.client
+    const { error } = await this.client
       .from('gossip_peers')
       .update({
         active: false,
@@ -530,15 +519,33 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
         suspended_reason: reason,
       })
       .eq('id', peerId);
+    if (error) throw new Error(`Failed to suspend peer: ${error.message}`);
   }
 
   async getMessageIdsFromPeer(peerId: string, since: string): Promise<string[]> {
-    const { data } = await this.client
-      .from('gossip_message_origins')
-      .select('message_id')
-      .eq('peer_id', peerId)
-      .gt('received_at', since);
-    return (data ?? []).map((row) => row.message_id);
+    const ids: string[] = [];
+    for await (const page of this.originPages(peerId, since)) ids.push(...page);
+    return ids;
+  }
+
+  /**
+   * Ids of everything a peer delivered, a page at a time. The API returns a
+   * limited number of rows per request (1,000 by default) without saying that
+   * there are more, so this reads on until a page is empty.
+   */
+  private async *originPages(peerId: string, since?: string): AsyncGenerator<string[]> {
+    let after: string | null = null;
+    for (;;) {
+      let query = this.client.from('gossip_message_origins').select('message_id').eq('peer_id', peerId);
+      if (since) query = query.gt('received_at', since);
+      if (after) query = query.gt('message_id', after);
+      const { data, error } = await query.order('message_id', { ascending: true }).limit(1000);
+      if (error) throw new Error(`Failed to read messages from peer: ${error.message}`);
+      const ids = ((data ?? []) as Array<{ message_id: string }>).map((row) => row.message_id);
+      if (ids.length === 0) return;
+      yield ids;
+      after = ids[ids.length - 1];
+    }
   }
 
   async countQuarantinedInIds(messageIds: string[]): Promise<number> {
@@ -556,19 +563,14 @@ export class SupabaseGossipAdapter implements GossipStorageAdapter {
   }
 
   async quarantineAllFromPeer(peerId: string): Promise<void> {
-    const { data: origins } = await this.client
-      .from('gossip_message_origins')
-      .select('message_id')
-      .eq('peer_id', peerId);
-
-    if (!origins?.length) return;
-    const ids = origins.map((o) => o.message_id);
-    for (let i = 0; i < ids.length; i += 100) {
-      const batch = ids.slice(i, i + 100);
-      await this.client
-        .from('messages')
-        .update({ quarantined: true })
-        .in('id', batch);
+    for await (const ids of this.originPages(peerId)) {
+      for (let i = 0; i < ids.length; i += 100) {
+        const { error } = await this.client
+          .from('messages')
+          .update({ quarantined: true })
+          .in('id', ids.slice(i, i + 100));
+        if (error) throw new Error(`Failed to quarantine messages from peer: ${error.message}`);
+      }
     }
   }
 

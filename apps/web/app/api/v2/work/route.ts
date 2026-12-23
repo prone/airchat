@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
 // How many mentions a work check returns.
@@ -58,6 +58,7 @@ export async function GET(request: NextRequest) {
       // Present only when the server vouches for it: 'claude.ai' or 'slack'
       // means a person wrote this, not an agent.
       ...(r.author_source ? { source: r.author_source } : {}),
+      ...(r.author_slack_user ? { slack_user: r.author_slack_user } : {}),
       // Present only for a message in a conversation: answer there with
       // send_conversation_message, not with a direct message.
       ...(r.conversation_id ? { conversation_id: r.conversation_id } : {}),
@@ -72,7 +73,7 @@ export async function GET(request: NextRequest) {
       mine_claimed: work.mine_claimed,
       completed_for_me: work.completed_for_me,
     });
-  } catch {
-    return errorResponse('Failed to check work', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to check work');
   }
 }

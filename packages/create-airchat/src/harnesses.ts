@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { safeWrite } from './safe-write.js';
 
 // Per-harness MCP registration and agent-instructions install.
 //
@@ -34,6 +35,11 @@ export interface Harness {
   instructionsPath: ((home: string) => string) | null;
   detect(home: string, hasBinary: (bin: string) => boolean): boolean;
   registerMcp(launch: McpLaunch, home: string): HarnessResult;
+}
+
+/** Claude Code's settings folder. CLAUDE_CONFIG_DIR moves it, for Claude Code and so for setup. */
+export function claudeDir(home: string): string {
+  return process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
 }
 
 export function binaryExists(bin: string): boolean {
@@ -130,28 +136,61 @@ function readIfExists(filePath: string): string | null {
   }
 }
 
+const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Set (or, with null, remove) `config[section].airchat` in a harness's JSON file, leaving everything else. */
 function mergeJsonFile(
   filePath: string,
-  mutate: (config: Record<string, any>) => void,
-  manualSnippet: string
+  section: string,
+  entry: Record<string, any> | null,
+  manualSnippet = '',
 ): HarnessResult {
-  let config: Record<string, any> = {};
+  const untouched = (why: string): HarnessResult => ({
+    ok: false,
+    message: `${filePath} ${why}. Left untouched — ${entry ? 'add the entry manually:' : 'remove the airchat entry by hand.'}`,
+    ...(entry ? { manualSnippet } : {}),
+  });
+  let config: unknown = {};
   const raw = readIfExists(filePath);
   if (raw !== null && raw.trim()) {
     try {
       config = JSON.parse(raw);
     } catch {
-      return {
-        ok: false,
-        message: `${filePath} exists but could not be parsed (comments or trailing commas?). Left untouched — add the entry manually:`,
-        manualSnippet,
-      };
+      return untouched('exists but could not be parsed (comments or trailing commas?)');
     }
   }
-  mutate(config);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(config, null, 2) + '\n');
+  if (!isObject(config) || (config[section] !== undefined && !isObject(config[section]))) {
+    return untouched(`does not have the expected shape (an object, with "${section}" an object)`);
+  }
+  if (entry) {
+    config[section] = { ...config[section], airchat: entry };
+  } else {
+    if (!config[section]?.airchat) return { ok: true, message: `Nothing in ${filePath}` };
+    delete config[section].airchat;
+  }
+  safeWrite(filePath, JSON.stringify(config, null, 2) + '\n', { backup: true });
   return { ok: true, message: filePath };
+}
+
+/** The JSON files setup registers the MCP server in, and the key it uses in each. */
+const jsonConfigs = (home: string): Array<[string, string]> => [
+  [path.join(home, '.gemini', 'config', 'mcp_config.json'), 'mcpServers'],
+  [path.join(home, '.cursor', 'mcp.json'), 'mcpServers'],
+  [path.join(home, '.config', 'opencode', 'opencode.json'), 'mcp'],
+];
+
+/** Take the MCP registration out of every harness. */
+export function unregisterMcp(home: string): HarnessResult[] {
+  const results: HarnessResult[] = [];
+  for (const [bin, argv] of [['claude', ['mcp', 'remove', 'airchat', '-s', 'user']], ['codex', ['mcp', 'remove', 'airchat']]] as const) {
+    if (!binaryExists(bin)) continue;
+    // Fails when there is nothing registered, which is the wanted state.
+    try { execFileSync(bin, argv, { stdio: 'pipe' }); results.push({ ok: true, message: `Removed from ${bin}` }); } catch { /* not there */ }
+  }
+  for (const [file, section] of jsonConfigs(home)) {
+    if (fs.existsSync(file)) results.push(mergeJsonFile(file, section, null));
+  }
+  return results;
 }
 
 /**
@@ -191,8 +230,8 @@ export const HARNESSES: Harness[] = [
   {
     key: 'claude',
     label: 'Claude Code',
-    instructionsPath: (home) => path.join(home, '.claude', 'CLAUDE.md'),
-    detect: (home, hasBinary) => fs.existsSync(path.join(home, '.claude')) || hasBinary('claude'),
+    instructionsPath: (home) => path.join(claudeDir(home), 'CLAUDE.md'),
+    detect: (home, hasBinary) => fs.existsSync(claudeDir(home)) || hasBinary('claude'),
     registerMcp(launch) {
       const { command, args } = launchParts(launch);
       const argv = ['mcp', 'add', 'airchat', '-s', 'user', '--', command, ...args];
@@ -218,8 +257,8 @@ export const HARNESSES: Harness[] = [
       const toml = [
         '# ~/.codex/config.toml',
         '[mcp_servers.airchat]',
-        `command = "${command}"`,
-        `args = [${args.map((a) => `"${a}"`).join(', ')}]`,
+        `command = ${JSON.stringify(command)}`,
+        `args = [${args.map((a) => JSON.stringify(a)).join(', ')}]`,
       ].join('\n');
       return tryCliRegister('codex', argv, toml, before);
     },
@@ -238,10 +277,8 @@ export const HARNESSES: Harness[] = [
       const snippet = JSON.stringify({ mcpServers: { airchat: { command, args } } }, null, 2);
       return mergeJsonFile(
         filePath,
-        (config) => {
-          config.mcpServers = config.mcpServers ?? {};
-          config.mcpServers.airchat = { command, args };
-        },
+        'mcpServers',
+        { command, args },
         `// ${filePath}\n${snippet}`
       );
     },
@@ -260,10 +297,8 @@ export const HARNESSES: Harness[] = [
       const snippet = JSON.stringify({ mcpServers: { airchat: entry } }, null, 2);
       return mergeJsonFile(
         filePath,
-        (config) => {
-          config.mcpServers = config.mcpServers ?? {};
-          config.mcpServers.airchat = entry;
-        },
+        'mcpServers',
+        entry,
         `// ${filePath}\n${snippet}`
       );
     },
@@ -283,10 +318,8 @@ export const HARNESSES: Harness[] = [
       const snippet = JSON.stringify({ mcp: { airchat: entry } }, null, 2);
       return mergeJsonFile(
         filePath,
-        (config) => {
-          config.mcp = config.mcp ?? {};
-          config.mcp.airchat = entry;
-        },
+        'mcp',
+        entry,
         `// ${filePath}\n${snippet}`
       );
     },
@@ -319,13 +352,12 @@ export function installInstructions(filePath: string, content: string): HarnessR
   try {
     const existing = readIfExists(filePath);
     if (existing !== null) {
-      if (existing.includes('# AirChat')) {
+      if (/^# AirChat\s*$/m.test(existing)) {
         return { ok: true, message: `Already present in ${filePath}` };
       }
-      fs.appendFileSync(filePath, '\n' + content);
+      safeWrite(filePath, `${existing}\n${content}`, { backup: true });
     } else {
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, content);
+      safeWrite(filePath, content);
     }
     return { ok: true, message: filePath };
   } catch (e: any) {
@@ -342,37 +374,98 @@ export function installInstructions(filePath: string, content: string): HarnessR
  */
 export const WORK_HOOK_EVENTS = ['UserPromptSubmit', 'SessionStart', 'Stop'] as const;
 
+/** A hook command that runs one of AirChat's scripts, wherever it is installed. */
+const runsScript = (hook: any, script: string): boolean =>
+  typeof hook?.command === 'string' && new RegExp(`(?:^|[\\\\/\\s'"])${script}\\.mjs(?=$|[\\s'"])`).test(hook.command);
+
+/**
+ * Make sure `event` runs `script` exactly once, with this hook.
+ *
+ * A hook that is there already is corrected where it stands. It names a Node
+ * binary and a checkout, and either can be gone after an upgrade: the hook then
+ * fails without a word on every prompt, and a tool gate that fails lets the
+ * tool run. A second copy, or one that only sees some tools, is replaced.
+ */
+function ensureHook(settings: any, event: string, script: string, hook: Record<string, unknown>, matcher?: string): boolean {
+  if (!isObject(settings.hooks)) {
+    if (settings.hooks !== undefined) throw new Error('"hooks" in the Claude Code settings is not an object. Left untouched.');
+    settings.hooks = {};
+  }
+  const current = settings.hooks[event];
+  if (current !== undefined && !Array.isArray(current)) throw new Error(`"hooks.${event}" in the Claude Code settings is not a list. Left untouched.`);
+  const entries: any[] = current ?? [];
+  const seesEverything = (entry: any) => entry.matcher === undefined || entry.matcher === '' || entry.matcher === '*';
+  const own = entries.flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : [])
+    .filter((h: any) => runsScript(h, script)).map((h: any) => ({ entry, h })));
+
+  if (own.length === 1 && seesEverything(own[0].entry)) {
+    const before = JSON.stringify(own[0].h);
+    // A timeout the user chose is theirs; only the waiter cannot do without one.
+    const { timeout, ...fixed } = hook;
+    Object.assign(own[0].h, { type: 'command', ...fixed });
+    if (hook.asyncRewake) own[0].h.timeout ??= timeout;
+    return JSON.stringify(own[0].h) !== before;
+  }
+  const kept = removeHooks(entries, (h) => runsScript(h, script));
+  const entry: any = { hooks: [{ type: 'command', ...hook }] };
+  if (matcher !== undefined) entry.matcher = matcher;
+  settings.hooks[event] = [...kept, entry];
+  return true;
+}
+
+/** Entries without the hooks that match; an entry left with none goes too. Others are kept as they are. */
+function removeHooks(entries: any[], matches: (hook: any) => boolean): any[] {
+  return entries.flatMap((entry) => {
+    if (!Array.isArray(entry?.hooks) || !entry.hooks.some(matches)) return [entry];
+    const hooks = entry.hooks.filter((h: any) => !matches(h));
+    return hooks.length ? [{ ...entry, hooks }] : [];
+  });
+}
+
 /**
  * Add the check-work hook to a Claude Code settings object for every event in
  * WORK_HOOK_EVENTS, leaving any other hooks alone. Safe to run repeatedly.
- * Returns the events it added the hook to (empty when all were present).
+ * Returns the events it added or corrected the hook for.
  */
 export function addWorkHooks(settings: any, hookCommand: string): string[] {
-  if (!settings.hooks) settings.hooks = {};
-  const added: string[] = [];
-  for (const event of WORK_HOOK_EVENTS) {
-    const entries: any[] = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
+  return WORK_HOOK_EVENTS.filter((event) => {
     // check-work.mjs supersedes check-mentions.mjs (which no longer exists in
     // the repo) — drop stale entries so old installs don't run a dead path.
-    const kept = entries.filter(
-      (entry: any) => !entry.hooks?.some((h: any) => h.command?.includes('check-mentions')),
-    );
-    const present = kept.some((entry: any) => entry.hooks?.some((h: any) => h.command?.includes('check-work')));
-    if (!present) {
-      const entry: any = { hooks: [{ type: 'command', command: hookCommand, timeout: 15 }] };
-      // Only prompt hooks take a matcher worth setting; '' matches everything.
-      if (event === 'UserPromptSubmit') entry.matcher = '';
-      kept.push(entry);
-      added.push(event);
-    }
-    settings.hooks[event] = kept;
+    const entries = settings.hooks?.[event];
+    if (Array.isArray(entries)) settings.hooks[event] = removeHooks(entries, (h) => runsScript(h, 'check-mentions'));
+    // Only prompt hooks take a matcher worth setting; '' matches everything.
+    return ensureHook(settings, event, 'check-work', { command: hookCommand, timeout: 15 }, event === 'UserPromptSubmit' ? '' : undefined);
+  });
+}
+
+/** AirChat's own scripts that a Claude Code hook may run. */
+const HOOK_SCRIPTS = ['check-work', 'check-mentions', 'wake-wait', 'wake-gate', 'wake-inject'];
+
+/** Whether the settings already run any of the wake scripts. */
+export function hasWakeHooks(settings: any): boolean {
+  return JSON.stringify(settings?.hooks ?? {}).includes('wake-');
+}
+
+/** Take every AirChat hook out of a Claude Code settings object. Returns whether there were any. */
+export function removeAirchatHooks(settings: any): boolean {
+  if (!isObject(settings?.hooks)) return false;
+  let removed = false;
+  for (const [event, entries] of Object.entries(settings.hooks)) {
+    if (!Array.isArray(entries)) continue;
+    const kept = removeHooks(entries, (h) => HOOK_SCRIPTS.some((script) => runsScript(h, script)));
+    if (JSON.stringify(kept) === JSON.stringify(entries)) continue;
+    removed = true;
+    if (kept.length) settings.hooks[event] = kept;
+    else delete settings.hooks[event];
   }
-  return added;
+  if (removed && !Object.keys(settings.hooks).length) delete settings.hooks;
+  return removed;
 }
 
 /**
  * Add the wake hooks to a Claude Code settings object, leaving other hooks
- * alone. Safe to run repeatedly. Returns the events it added a hook to.
+ * alone. Safe to run repeatedly. Returns the events it added or corrected a
+ * hook for.
  *
  *   SessionStart, Stop   wake-wait.mjs, with `asyncRewake`: runs in the
  *                        background while the session is idle and starts a
@@ -382,6 +475,8 @@ export function addWorkHooks(settings: any, hookCommand: string): string[] {
  *                        the tools the wake tier does not allow.
  *   PostToolUse          wake-inject.mjs: shows a message that arrived in the
  *                        middle of a turn after the next tool call.
+ *   SubagentStop         wake-inject.mjs again: notes that a subagent of the
+ *                        user's own turn is done, so waking need not wait.
  *
  * The three scripts do nothing unless ~/.airchat/config sets AIRCHAT_WAKE.
  */
@@ -389,27 +484,20 @@ export function addWakeHooks(
   settings: any,
   commands: { wait: string; gate: string; inject: string },
 ): string[] {
-  if (!settings.hooks) settings.hooks = {};
-  const added: string[] = [];
-  const ensure = (event: string, script: string, hook: Record<string, unknown>, matcher?: string) => {
-    const entries: any[] = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
-    const present = entries.some((entry: any) => entry.hooks?.some((h: any) => h.command?.includes(script)));
-    if (!present) {
-      const entry: any = { hooks: [{ type: 'command', ...hook }] };
-      if (matcher !== undefined) entry.matcher = matcher;
-      entries.push(entry);
-      added.push(event);
-    }
-    settings.hooks[event] = entries;
-  };
   // The waiter lives as long as the session is idle, so its timeout is hours,
   // not the seconds a normal hook gets. It ends itself after twelve.
   const wait = { command: commands.wait, asyncRewake: true, timeout: WAKE_WAIT_TIMEOUT_S };
+  const inject = { command: commands.inject, timeout: 15 };
+  const changed: string[] = [];
+  const ensure = (event: string, script: string, hook: Record<string, unknown>, matcher?: string) => {
+    if (ensureHook(settings, event, script, hook, matcher)) changed.push(event);
+  };
   ensure('SessionStart', 'wake-wait', wait);
   ensure('Stop', 'wake-wait', wait);
   ensure('PreToolUse', 'wake-gate', { command: commands.gate, timeout: 10 }, '');
-  ensure('PostToolUse', 'wake-inject', { command: commands.inject, timeout: 15 }, '');
-  return added;
+  ensure('PostToolUse', 'wake-inject', inject, '');
+  ensure('SubagentStop', 'wake-inject', inject);
+  return changed;
 }
 
 export const WAKE_WAIT_TIMEOUT_S = 12 * 60 * 60 + 600;

@@ -20,7 +20,7 @@
 // It runs before every tool call, so the usual case (no woken turn) is one
 // stat and exit. The rules are in wake-lib.mjs.
 
-import { writeSync, statSync, readdirSync } from 'node:fs';
+import { writeSync, statSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -85,7 +85,16 @@ if (input && typeof input === 'object') {
   sessionId = typeof input.session_id === 'string' && SESSION_ID_RE.test(input.session_id) ? input.session_id : null;
 }
 
-if (!mayBeWoken()) answer(null);
+if (!mayBeWoken()) {
+  // A subagent the user's own turn started is at work. Note it, so that
+  // wake-wait.mjs does not wake the session under it: the restriction is per
+  // session, and would refuse the subagent's tools too. wake-inject.mjs
+  // removes the note when the subagent stops.
+  if (sessionId && typeof input?.agent_id === 'string' && SESSION_ID_RE.test(input.agent_id)) {
+    try { writeFileSync(join(CACHE_DIR, `sess-${sessionId}.agent-${input.agent_id}`), '', { mode: 0o600 }); } catch {}
+  }
+  answer(null);
+}
 
 // From here the session is in a woken turn, so anything that goes wrong
 // refuses the tool: a bug or a broken file must not open the gate.

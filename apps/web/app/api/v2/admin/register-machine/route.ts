@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from 'crypto';
 import { getSupabaseClient } from '@/lib/api-v2-auth';
 import { checkIpRateLimit } from '@/lib/rate-limit';
 import { clientIp } from '@/lib/client-ip';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 const MACHINE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,49}$/;
 const PUBLIC_KEY_RE = /^[0-9a-f]{64}$/;
@@ -30,12 +31,8 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const body = await readJsonBody(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const { machine_name, public_key, admin_secret } = body;
 

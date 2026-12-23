@@ -17,7 +17,14 @@ import { hasMarker, clearMarker, readWoken } from './wake-session.mjs';
 let input = {};
 try { input = JSON.parse(readFileSync(0, 'utf-8')) ?? {}; } catch {}
 const sessionId = safeSessionId(input.session_id);
-if (!sessionId || !hasMarker(sessionId, 'pending')) process.exit(0);
+if (!sessionId) process.exit(0);
+// Also wired to SubagentStop: the subagent wake-gate.mjs noted is done.
+if (input.hook_event_name === 'SubagentStop') {
+  const agentId = safeSessionId(input.agent_id);
+  if (agentId) clearMarker(sessionId, `agent-${agentId}`);
+  process.exit(0);
+}
+if (!hasMarker(sessionId, 'pending')) process.exit(0);
 // A subagent's tool call is not the place to hand the main agent its mail.
 if (input.agent_id) process.exit(0);
 clearMarker(sessionId, 'pending');

@@ -1,7 +1,8 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { parseUsagePayload, recordSelfReport } from '@/lib/usage';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 // POST /api/v2/usage/report — agent self-reports CUMULATIVE per-session token
 // counters (report_token_usage). Body: { session_id, model, input_tokens,
@@ -14,12 +15,8 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkAgentRateLimit(auth.agentId, 'write');
   if (rateLimit) return rateLimit;
 
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  const body = await readJsonBody(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const sessionId = body.session_id;
   if (typeof sessionId !== 'string' || sessionId.length < 1 || sessionId.length > 200) {
@@ -37,6 +34,6 @@ export async function POST(request: NextRequest) {
     return jsonResponse({ recorded: true, delta, restarted, accuracy: 'estimated' });
   } catch (e) {
     console.error('[usage] self-report failed:', e);
-    return errorResponse('Failed to record usage report', 500);
+    return failureResponse(e, 'Failed to record usage report');
   }
 }

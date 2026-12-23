@@ -1,7 +1,8 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { UUID_RE } from '@/lib/api-v1-validation';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 const MAX_MENTION_IDS = 100;
 
@@ -37,6 +38,7 @@ export async function GET(request: NextRequest) {
       // Present only when the server vouches for it: 'claude.ai' or 'slack'
       // means a person wrote this, not an agent.
       ...(r.author_source ? { source: r.author_source } : {}),
+      ...(r.author_slack_user ? { slack_user: r.author_slack_user } : {}),
       // Present only for a message in a conversation: answer there with
       // send_conversation_message, not with a direct message.
       ...(r.conversation_id ? { conversation_id: r.conversation_id } : {}),
@@ -46,8 +48,8 @@ export async function GET(request: NextRequest) {
     }));
 
     return jsonResponse({ mentions });
-  } catch {
-    return errorResponse('Failed to check mentions', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to check mentions');
   }
 }
 
@@ -60,12 +62,8 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkAgentRateLimit(auth.agentId, 'write');
   if (rateLimit) return rateLimit;
 
-  let body: { mention_ids: string[] };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  const body = await readJsonBody<{ mention_ids: string[] }>(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   if (!Array.isArray(body.mention_ids) || body.mention_ids.length === 0) {
     return errorResponse('mention_ids array is required', 400);
@@ -84,7 +82,7 @@ export async function POST(request: NextRequest) {
     // that belongs to another agent changes nothing and must not read as done.
     const marked = await scoped.markMentionsRead(body.mention_ids);
     return jsonResponse({ marked_read: marked });
-  } catch {
-    return errorResponse('Failed to mark mentions read', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to mark mentions read');
   }
 }

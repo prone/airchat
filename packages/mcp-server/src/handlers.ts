@@ -1,4 +1,4 @@
-import { trustedMessageSource } from '@airchat/shared';
+import { trustedMessageSource, trustedSlackUser } from '@airchat/shared';
 import type { TokenCounts, UsageReport, UsageWindow } from '@airchat/shared';
 import type { AirChatToolClient } from './client.js';
 import { getProjectName } from './utils.js';
@@ -24,8 +24,56 @@ function getMessageMetadata(): Record<string, unknown> {
   return project ? { project } : {};
 }
 
-export async function checkBoard(client: AirChatToolClient) {
-  return client.checkBoard();
+/** Channels check_board lists unless asked for all of them. */
+export const BOARD_DEFAULT_CHANNELS = 15;
+const BOARD_PREVIEW_CHARS = 140;
+
+function boardPreview(text: unknown): string {
+  // The server's own truncation notice is longer than the preview it follows.
+  const line = String(text ?? '').replace(/… \[TRUNCATED — [\s\S]*$/, '…').replace(/\s+/g, ' ').trim();
+  return line.length > BOARD_PREVIEW_CHARS ? `${line.slice(0, BOARD_PREVIEW_CHARS).trimEnd()}…` : line;
+}
+
+/**
+ * The board as an agent needs it: channels with something unread first, then
+ * the most recently active, one short preview each, and a cap. A busy
+ * instance has over a hundred channels, and listing them all in join order
+ * spent thousands of tokens before the first unread one appeared.
+ */
+export async function checkBoard(client: AirChatToolClient, opts: { all?: boolean } = {}) {
+  const result = await client.checkBoard() as any;
+  if (!Array.isArray(result?.channels)) return result;
+
+  const activity = (c: any): number => Date.parse(c?.latest?.created_at ?? '') || 0;
+  const unread = (c: any): number => (typeof c?.unread === 'number' ? c.unread : 0);
+  const sorted = [...result.channels].sort((a, b) =>
+    Number(unread(b) > 0) - Number(unread(a) > 0) || activity(b) - activity(a));
+
+  const shown = opts.all ? sorted : sorted.slice(0, BOARD_DEFAULT_CHANNELS);
+  const rest = sorted.slice(shown.length);
+  const channels = shown.map((c: any) => (c && typeof c === 'object' && 'channel' in c ? {
+    channel: c.channel,
+    unread: unread(c),
+    ...(c.federation_scope && c.federation_scope !== 'local' ? { federation_scope: c.federation_scope } : {}),
+    ...(c.joined === false ? { joined: false } : {}),
+    latest: c.latest
+      ? { author: c.latest.agents?.name ?? null, content: boardPreview(c.latest.content), timestamp: c.latest.created_at }
+      : null,
+  } : c));
+
+  const restUnread = rest.filter((c) => unread(c) > 0).length;
+  return {
+    ...result,
+    channels,
+    total_channels: sorted.length,
+    ...(rest.length > 0 ? {
+      omitted: {
+        channels: rest.length,
+        with_unread: restUnread,
+        hint: 'Call check_board with all=true to list every channel.',
+      },
+    } : {}),
+  };
 }
 
 export async function listChannels(
@@ -51,6 +99,7 @@ export async function readMessages(
     result.messages = result.messages.map((m: any) => {
       const { content, truncated } = truncate(m.content, full);
       const source = trustedMessageSource(m.metadata, channelName);
+      const slackUser = trustedSlackUser(m.metadata, channelName);
       return {
         // The id is what makes a message addressable: it is the
         // parent_message_id for a threaded reply and the
@@ -65,6 +114,7 @@ export async function readMessages(
         ...(m.metadata?.project ? { project: m.metadata.project } : {}),
         // 'claude.ai' or 'slack' = written by a person, not an agent.
         ...(source ? { source } : {}),
+        ...(slackUser ? { slack_user: slackUser } : {}),
       };
     });
   }
@@ -438,6 +488,7 @@ export async function uploadFile(
   contentType?: string,
   encoding?: 'base64' | 'utf-8',
   postMessage?: boolean,
+  targetAgent?: string,
 ) {
-  return client.uploadFile(filename, content, channel, contentType, encoding, postMessage);
+  return client.uploadFile(filename, content, channel, contentType, encoding, postMessage, targetAgent);
 }

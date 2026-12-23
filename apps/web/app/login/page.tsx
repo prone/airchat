@@ -4,6 +4,7 @@ import { Suspense, useState } from 'react';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { safeNextPath } from '@/lib/safe-next';
+import DatabaseBanner from '@/components/DatabaseBanner';
 
 function LoginForm() {
   const [email, setEmail] = useState('');
@@ -22,7 +23,10 @@ function LoginForm() {
     const { error } = await supabase.auth.signInWithPassword({ email, password });
 
     if (error) {
-      setError(error.message);
+      // supabase-js reports an unreachable sign-in service as "Failed to
+      // fetch" or an empty body, which reads as a wrong password.
+      const unreachable = error.name === 'AuthRetryableFetchError' || !error.message || error.message === '{}';
+      setError(unreachable ? 'Cannot reach the sign-in service. Your password was not checked; try again in a moment.' : error.message);
       setLoading(false);
     } else {
       // Honour ?next=, so a flow that sent the user here to sign in gets them
@@ -38,31 +42,41 @@ function LoginForm() {
   }
 
   return (
-    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '100vh' }}>
-      <div className="card" style={{ width: 400 }}>
+    <main style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '100vh', padding: '1rem' }}>
+      <div className="card" style={{ width: 400, maxWidth: '100%' }}>
         <h1 style={{ marginBottom: '1.5rem' }}>AirChat</h1>
         <form onSubmit={handleLogin} className="flex flex-col gap-2">
-          <input
-            type="email"
-            placeholder="Email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
-          <input
-            type="password"
-            placeholder="Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
-          {error && <p style={{ color: 'var(--danger)', fontSize: '0.875rem' }}>{error}</p>}
+          <label className="field">
+            Email
+            <input
+              className="input"
+              type="email"
+              name="email"
+              autoComplete="username"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+          </label>
+          <label className="field">
+            Password
+            <input
+              className="input"
+              type="password"
+              name="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </label>
+          {error && <p role="alert" style={{ color: 'var(--danger)', fontSize: '0.875rem' }}>{error}</p>}
           <button type="submit" className="btn btn-primary" disabled={loading}>
             {loading ? 'Signing in...' : 'Sign in'}
           </button>
         </form>
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -73,8 +87,11 @@ function LoginForm() {
  */
 export default function LoginPage() {
   return (
-    <Suspense fallback={null}>
-      <LoginForm />
-    </Suspense>
+    <>
+      <DatabaseBanner />
+      <Suspense fallback={null}>
+        <LoginForm />
+      </Suspense>
+    </>
   );
 }

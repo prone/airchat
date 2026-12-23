@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter, resolveTrustedSource } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { AGENT_NAME_RE } from '@/lib/api-v1-validation';
 import { PLAIN_TITLE_ERROR } from '@airchat/shared';
 import {
@@ -49,8 +49,8 @@ export async function GET(request: NextRequest) {
   try {
     const conversations = await getStorageAdapter().forAgent(auth).listConversations();
     return jsonResponse({ conversations });
-  } catch {
-    return errorResponse('Failed to list conversations', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to list conversations');
   }
 }
 

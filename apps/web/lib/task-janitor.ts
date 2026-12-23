@@ -9,7 +9,8 @@
  *  1. Stale claims — a worker died mid-inference and its task sits `claimed`
  *     forever. Released back to `open` after AIRCHAT_TASK_CLAIM_TIMEOUT_MIN
  *     (default 30; workers' own inference timeout is 10), with a visible
- *     announcement in the task's channel.
+ *     announcement in the task's channel. After its third claim the database
+ *     closes the task as failed instead (migration 00048).
  *  2. Orphaned tasks — `open` past the orphan age with no active agent
  *     advertising a matching capability. Warned once, in the task's channel
  *     (never auto-cancelled: cancel is creator-only by design). Silence is
@@ -21,6 +22,9 @@
  *     deleted in small batches (see purgeOldUsage below). It rides on this
  *     loop because it is the same kind of housekeeping and needs no worker of
  *     its own.
+ *  4. Other retention — also once a day: leftover OAuth records, mentions
+ *     read long ago, idle usage cursors and old note revisions (see
+ *     purgeStaleRecords below). Messages are never deleted.
  *
  * IO discipline (the disk-budget lesson): one sweep per 5 minutes, reads
  * first, writes only when something needs fixing. A quiet queue costs two
@@ -146,6 +150,16 @@ async function sweep(): Promise<void> {
   try {
     const released = await adapter.releaseStaleClaims(new Date(now - claimTimeoutMs()).toISOString());
     for (const task of released) {
+      if (task.status === 'done') {
+        console.log(`[task-janitor] gave up on task ${task.id} (${task.title})`);
+        await announce(
+          task.channel_id,
+          `[task ${task.id.slice(0, 8)} failed] ${task.title}\nClosed: several agents claimed it and none completed it within ${Math.round(claimTimeoutMs() / 60000)} minutes. Post it again to retry.`,
+          task.id,
+          'failed',
+        );
+        continue;
+      }
       console.log(`[task-janitor] released stale claim on task ${task.id} (${task.title})`);
       await announce(
         task.channel_id,
@@ -246,6 +260,70 @@ export function resetUsagePurgeClock(): void {
   usagePurgedAtMs = null;
 }
 
+// ── Other retention ─────────────────────────────────────────────────────────
+
+/** Rows per table and request. Each request is its own short transaction. */
+const STALE_PURGE_BATCH = 2000;
+/** At most 20 requests per daily run, like the usage events above. */
+const STALE_PURGE_MAX_BATCHES = 20;
+
+let stalePurgedAtMs: number | null = null;
+
+/** Call a retention function. Null when this database does not have it yet. */
+async function callRetention(fn: string, args?: Record<string, unknown>): Promise<unknown> {
+  const { data, error } = await getSupabaseClient().rpc(fn, args);
+  if (!error) return data;
+  if ((error as { code?: string }).code === 'PGRST202') return null;
+  throw new Error(`${fn}: ${error.message}`);
+}
+
+/**
+ * Delete records nothing needs any more, at most once a day. The ages, and
+ * what is kept regardless of age, are decided in the database: see
+ * purge_stale_records (migration 00046) and prune_note_revisions (00016:
+ * after 90 days, every tenth revision, the first and the current one stay).
+ *
+ * Returns the number of rows deleted per table. A failure is logged and tried
+ * again on the next sweep; it never fails the sweep.
+ */
+export async function purgeStaleRecords(now: number = Date.now()): Promise<Record<string, number>> {
+  if (stalePurgedAtMs !== null && now - stalePurgedAtMs < USAGE_PURGE_INTERVAL_MS) return {};
+  const deleted: Record<string, number> = {};
+  const add = (table: string, count: number) => {
+    if (count > 0) deleted[table] = (deleted[table] ?? 0) + count;
+  };
+  let failed = false;
+  const attempt = async (work: () => Promise<void>) => {
+    try {
+      await work();
+    } catch (err) {
+      failed = true;
+      console.error(`[task-janitor] retention failed: ${err instanceof Error ? err.message : err}`);
+    }
+  };
+
+  // Separate attempts: one of them failing must not starve the other.
+  await attempt(async () => {
+    for (let batch = 0; batch < STALE_PURGE_MAX_BATCHES; batch++) {
+      const counts = await callRetention('purge_stale_records', { p_batch: STALE_PURGE_BATCH });
+      if (!counts) return;
+      const entries = Object.entries(counts as Record<string, number>);
+      for (const [table, count] of entries) add(table, Number(count));
+      if (!entries.some(([, count]) => Number(count) >= STALE_PURGE_BATCH)) return;
+    }
+  });
+  await attempt(async () => add('note_revisions', Number((await callRetention('prune_note_revisions')) ?? 0)));
+
+  if (!failed) stalePurgedAtMs = now;
+  if (Object.keys(deleted).length > 0) console.log(`[task-janitor] retention deleted ${JSON.stringify(deleted)}`);
+  return deleted;
+}
+
+/** Forget when the other records were last purged. For tests. */
+export function resetStalePurgeClock(): void {
+  stalePurgedAtMs = null;
+}
+
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 
 let janitorInterval: ReturnType<typeof setInterval> | null = null;
@@ -277,6 +355,7 @@ export async function guardedSweep(): Promise<void> {
       // After the queue work, and whether or not it succeeded: retention has
       // its own daily clock and its own error handling.
       await purgeOldUsage();
+      await purgeStaleRecords();
     } finally {
       sweepRunning = false;
     }

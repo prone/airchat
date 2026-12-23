@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './agent-card.js';
+export * from './agent-name.js';
 export * from './usage.js';
 export * from './demo-fleet.js';
 export * from './tasks.js';
@@ -37,6 +38,7 @@ export {
 } from './storage.js';
 export {
   SupabaseStorageAdapter, BOARD_UNREAD_CAP, ChannelArchivedError, isChannelArchivedError, ParentMessageError, isParentMessageError,
+  DatabaseUnavailableError, isDatabaseUnavailableError, requireDatabaseAnswer, ChannelNotFoundError, isChannelNotFoundError,
   ConversationError, isConversationError, type ConversationErrorCode,
   type MessageSentEvent, type MessageSentListener,
 } from './supabase-adapter.js';

@@ -1,9 +1,10 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/api-v2-auth';
 import { requireInstanceAdmin } from '@/lib/instance-admin';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { UUID_RE } from '@/lib/api-v1-validation';
 import { issueReadToken, listReadTokens, revokeReadToken, READ_TOKEN_HEADER } from '@/lib/read-tokens';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 /**
  * Read tokens, managed by the person who runs the instance.
@@ -19,8 +20,8 @@ export async function GET(request: NextRequest) {
   if (denied) return denied;
   try {
     return jsonResponse({ tokens: await listReadTokens(getSupabaseClient()) });
-  } catch {
-    return errorResponse('Failed to list read tokens', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to list read tokens');
   }
 }
 
@@ -31,13 +32,8 @@ export async function POST(request: NextRequest) {
   const denied = await requireInstanceAdmin(request);
   if (denied) return denied;
 
-  let body: { name?: unknown; include_dms?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
-  if (!body || typeof body !== 'object') return errorResponse('Invalid JSON body', 400);
+  const body = await readJsonBody<{ name?: unknown; include_dms?: unknown }>(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (name.length < 1 || name.length > 100) {
@@ -60,8 +56,8 @@ export async function POST(request: NextRequest) {
       ...row,
       note: 'Store this token now. It is not kept and cannot be shown again.',
     }, 201);
-  } catch {
-    return errorResponse('Failed to issue read token', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to issue read token');
   }
 }
 
@@ -77,7 +73,7 @@ export async function DELETE(request: NextRequest) {
     const revoked = await revokeReadToken(getSupabaseClient(), id);
     if (!revoked) return errorResponse('No live token with that id', 404);
     return jsonResponse({ revoked: true, id });
-  } catch {
-    return errorResponse('Failed to revoke read token', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to revoke read token');
   }
 }

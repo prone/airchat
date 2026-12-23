@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { AGENT_NAME_RE } from '@/lib/api-v1-validation';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,199}$/;
@@ -29,7 +29,7 @@ export async function GET(request: NextRequest) {
     const scoped = adapter.forAgent(auth);
     const backlinks = await scoped.getNoteBacklinks(channel, slug);
     return jsonResponse({ slug, channel: channel ?? 'global', backlinks });
-  } catch {
-    return errorResponse('Failed to fetch backlinks', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to fetch backlinks');
   }
 }

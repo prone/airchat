@@ -1,5 +1,6 @@
 import { isConversationError, isPlainTitle } from '@airchat/shared';
-import { errorResponse } from '@/lib/api-v1-response';
+import { errorResponse, failureResponse } from '@/lib/api-v1-response';
+import { parseJsonObject, MAX_JSON_BODY_BYTES } from '@/lib/request-body';
 
 /** Agents in one conversation, the caller included. The database enforces it. */
 export const MAX_CONVERSATION_PARTICIPANTS = 8;
@@ -23,50 +24,21 @@ export function conversationErrorResponse(e: unknown, fallback: string) {
         return errorResponse(`A conversation can have at most ${MAX_CONVERSATION_PARTICIPANTS} agents`, 409);
     }
   }
-  return errorResponse(fallback, 500);
+  return failureResponse(e, fallback);
 }
 
 /** The largest request body a conversation route reads. A full message is a quarter of it. */
-export const MAX_BODY_BYTES = 512 * 1024;
+export const MAX_BODY_BYTES = MAX_JSON_BODY_BYTES;
 /** Said for a body that is too large as well as for one that is not an object. */
 export const BODY_ERROR = `Body must be a JSON object of at most ${MAX_BODY_BYTES / 1024} KB`;
 
 /** One rule for every title: see isPlainTitle in @airchat/shared. */
 export const titleIsPlain = isPlainTitle;
 
-/** The body as text, or null once it passes `maxBytes`. It is never held whole past that. */
-async function readTextCapped(request: Request, maxBytes: number): Promise<string | null> {
-  const declared = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) return null;
-  const reader = request.body?.getReader();
-  if (!reader) return '';
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > maxBytes) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString('utf-8');
-}
-
 /** A JSON object body, or null when the request does not carry one or it is too large. */
 export async function readObjectBody(request: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const text = await readTextCapped(request, MAX_BODY_BYTES);
-    if (text === null) return null;
-    const body: unknown = JSON.parse(text);
-    return typeof body === 'object' && body !== null && !Array.isArray(body)
-      ? (body as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  const parsed = await parseJsonObject(request, MAX_BODY_BYTES);
+  return parsed.ok ? parsed.body : null;
 }
 
 /** The trimmed message text, or the reason it is refused. */

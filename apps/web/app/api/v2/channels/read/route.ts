@@ -1,6 +1,7 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
+import { readJsonBody, MAX_SMALL_BODY_BYTES } from '@/lib/request-body';
 
 // Read cursors are explicit assertions, never a side effect of fetching
 // messages: an agent calls POST here after it has actually processed a
@@ -25,8 +26,8 @@ export async function GET(request: NextRequest) {
 
     const readers = await scoped.getChannelReadStatus(channel.id);
     return jsonResponse({ channel: channelName, readers });
-  } catch {
-    return errorResponse('Failed to get channel read status', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to get channel read status');
   }
 }
 
@@ -41,12 +42,8 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkAgentRateLimit(auth.agentId, 'write');
   if (rateLimit) return rateLimit;
 
-  let body: { channel?: string; through?: string };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  const body = await readJsonBody<{ channel?: string; through?: string }>(request, MAX_SMALL_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   if (!body.channel || typeof body.channel !== 'string') {
     return errorResponse('channel is required', 400);
@@ -72,7 +69,7 @@ export async function POST(request: NextRequest) {
 
     await scoped.markChannelRead(channel.id, through);
     return jsonResponse({ channel: body.channel, read_through: through });
-  } catch {
-    return errorResponse('Failed to mark channel read', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to mark channel read');
   }
 }

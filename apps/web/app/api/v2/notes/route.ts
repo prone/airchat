@@ -1,8 +1,9 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { AGENT_NAME_RE } from '@/lib/api-v1-validation';
 import { DIRECT_MESSAGES_CHANNEL, isChannelArchivedError, isPlainTitle, PLAIN_TITLE_ERROR } from '@airchat/shared';
+import { readJsonBody, MAX_NOTE_BODY_BYTES } from '@/lib/request-body';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,199}$/;
 const MAX_TITLE_LENGTH = 300;
@@ -78,7 +79,7 @@ export async function GET(request: NextRequest) {
       });
       return jsonResponse({ notes });
     } catch (e) {
-      return noteErrorResponse(e) ?? errorResponse('Failed to query notes', 500);
+      return noteErrorResponse(e) ?? failureResponse(e, 'Failed to query notes');
     }
   }
 
@@ -98,7 +99,7 @@ export async function GET(request: NextRequest) {
       });
       return jsonResponse({ notes });
     } catch (e) {
-      return noteErrorResponse(e) ?? errorResponse('Failed to list notes', 500);
+      return noteErrorResponse(e) ?? failureResponse(e, 'Failed to list notes');
     }
   }
 
@@ -120,7 +121,7 @@ export async function GET(request: NextRequest) {
     const revisions = await scoped.getNoteRevisions(channel, slug, 10);
     return jsonResponse({ ...result, recent_revisions: revisions });
   } catch (e) {
-    return noteErrorResponse(e) ?? errorResponse('Failed to read note', 500);
+    return noteErrorResponse(e) ?? failureResponse(e, 'Failed to read note');
   }
 }
 
@@ -133,7 +134,7 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkAgentRateLimit(auth.agentId, 'write');
   if (rateLimit) return rateLimit;
 
-  let body: {
+  const body = await readJsonBody<{
     channel?: string | null;
     slug: string;
     title: string;
@@ -141,12 +142,8 @@ export async function POST(request: NextRequest) {
     properties?: Record<string, unknown>;
     protect?: boolean;
     expected_revision?: number;
-  };
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse('Invalid JSON body', 400);
-  }
+  }>(request, MAX_NOTE_BODY_BYTES);
+  if (body instanceof NextResponse) return body;
 
   const { channel, slug, title, body_md, properties, protect, expected_revision } = body;
 
@@ -192,6 +189,6 @@ export async function POST(request: NextRequest) {
     });
     return jsonResponse({ note });
   } catch (e) {
-    return noteErrorResponse(e) ?? errorResponse('Failed to write note', 500);
+    return noteErrorResponse(e) ?? failureResponse(e, 'Failed to write note');
   }
 }

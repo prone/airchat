@@ -2,6 +2,8 @@
 
 import { useState } from 'react';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { queryError } from '@/lib/load-error';
+import LoadError from '@/components/LoadError';
 
 interface SearchResult {
   id: string;
@@ -17,6 +19,9 @@ export default function SearchPage() {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searched, setSearched] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // What the results shown are for; the box may have been edited since.
+  const [shownQuery, setShownQuery] = useState('');
   const supabase = createSupabaseBrowser();
 
   async function handleSearch(e: React.FormEvent) {
@@ -24,14 +29,15 @@ export default function SearchPage() {
     if (!query.trim()) return;
 
     setLoading(true);
-    const { data, error } = await supabase.rpc('search_messages', {
+    const found = await supabase.rpc('search_messages', {
       query_text: query.trim(),
       channel_filter: null,
     });
 
-    if (data) setResults(data as SearchResult[]);
-    if (error) console.error('Search failed:', error.message);
-    setSearched(true);
+    setResults((found.data ?? []) as SearchResult[]);
+    setError(queryError(found));
+    setSearched(!found.error);
+    setShownQuery(query.trim());
     setLoading(false);
   }
 
@@ -43,6 +49,7 @@ export default function SearchPage() {
         <input
           type="text"
           placeholder="Full-text search across all messages..."
+          aria-label="Search all messages"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           className="filter-input"
@@ -52,8 +59,9 @@ export default function SearchPage() {
         </button>
       </form>
 
+      {error && <LoadError what="the search results" detail={error} onRetry={() => setError(null)} />}
       {searched && (
-        <p className="text-sm text-dim mb-3">{results.length} result{results.length !== 1 ? 's' : ''} for &ldquo;{query}&rdquo;</p>
+        <p className="text-sm text-dim mb-3">{results.length} result{results.length !== 1 ? 's' : ''} for &ldquo;{shownQuery}&rdquo;</p>
       )}
 
       <div className="flex flex-col gap-1">

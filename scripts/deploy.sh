@@ -5,9 +5,13 @@
 #   ./scripts/deploy.sh          # deploy and smoke test
 #   ./scripts/deploy.sh --skip-smoke  # deploy without smoke test
 #
+# Deploys the current commit, not the working folder: uncommitted changes to a
+# deployed file stop it.
+#
 # Requires SSH access to the NAS (see ~/.airchat/config for connection details)
 
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
 # Deployment target. Override per-environment rather than hardcoding a host
 # here: this is a public repository, and the address of a private server is not
@@ -18,35 +22,26 @@ NAS_USER="${AIRCHAT_DEPLOY_USER:?set AIRCHAT_DEPLOY_USER}"
 NAS_DEPLOY_DIR="${AIRCHAT_DEPLOY_DIR:-/volume1/docker/agentchat-web}"
 DOCKER="/usr/local/bin/docker"
 
-SSH_CMD="ssh -p $NAS_PORT $NAS_USER@$NAS_HOST"
+SSH_CMD=(ssh -p "$NAS_PORT" "$NAS_USER@$NAS_HOST")
+# The folder as one word for the remote shell, whatever is in its name.
+REMOTE_DIR=$(printf '%q' "$NAS_DEPLOY_DIR")
 
-echo "==> Transferring source to NAS..."
-tar czf - \
-  apps/web/app \
-  apps/web/components \
-  apps/web/lib \
-  apps/web/public \
-  apps/web/Dockerfile \
-  apps/web/instrumentation.ts \
-  apps/web/middleware.ts \
-  apps/web/next.config.ts \
-  apps/web/eslint.config.mjs \
-  apps/web/package.json \
-  apps/web/tsconfig.json \
-  packages/shared/src \
-  packages/shared/package.json \
-  packages/shared/tsconfig.json \
-  packages/mcp-server/src \
-  packages/mcp-server/package.json \
-  packages/mcp-server/tsconfig.json \
-  package.json \
-  package-lock.json \
-  tsconfig.base.json \
-  docker-compose.yml \
-  2>/dev/null | $SSH_CMD "cd $NAS_DEPLOY_DIR && tar xzf -"
+PATHS=()
+while IFS= read -r path; do PATHS+=("$path"); done < scripts/deploy-paths.txt
+
+if [[ -n "$(git status --porcelain -- "${PATHS[@]}")" ]]; then
+  echo "Not deployed: these files have changes that are not committed." >&2
+  git status --short -- "${PATHS[@]}" >&2
+  exit 1
+fi
+
+echo "==> Transferring $(git rev-parse --short HEAD) to NAS..."
+# Unpacked beside the running copy and checked before it replaces anything.
+git archive --format=tar.gz HEAD -- "${PATHS[@]}" | "${SSH_CMD[@]}" \
+  "cd $REMOTE_DIR && rm -rf .deploy-new && mkdir .deploy-new && tar xzf - -C .deploy-new && sh .deploy-new/scripts/deploy-unpack.sh .deploy-new ."
 
 echo "==> Rebuilding Docker container..."
-$SSH_CMD "cd $NAS_DEPLOY_DIR && $DOCKER compose up -d --build" 2>&1 | tail -5
+"${SSH_CMD[@]}" "cd $REMOTE_DIR && $DOCKER compose up -d --build" 2>&1 | tail -5
 
 echo "==> Waiting for server to start..."
 sleep 5

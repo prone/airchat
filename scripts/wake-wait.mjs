@@ -11,17 +11,18 @@
 // (AIRCHAT_WAKE_FROM). What the woken turn may do is enforced by
 // wake-gate.mjs; see wake-lib.mjs for the rules.
 
-import { readFileSync } from 'fs';
+import { readFileSync, realpathSync } from 'fs';
 import { join } from 'path';
 import { openClient, unwrap, cacheDir, readJson, readJsonBody, writeJson } from './hook-client.mjs';
 import { normalizeState } from './check-work-plan.mjs';
 import { formatWork } from './check-work-format.mjs';
 import { homedir } from 'os';
 import {
-  wakeSettings, wakeCandidates, wakeBudget, wakePreface, wokenRecord, projectFolder, safeSessionId, waiterCurrent, earlyAnswers, earlyPauseMs
+  wakeSettings, wakeCandidates, wakeBudget, wakePreface, wokenRecord, projectFolder, safeSessionId, waiterCurrent, earlyAnswers, earlyPauseMs,
+  retryPauseMs, withoutFileReferences,
 } from './wake-lib.mjs';
 import {
-  setMarker, clearMarker, hasMarker, readWoken, claimWaiter, claimMention, gateInstalled, audit, pruneStale, readMarker,
+  setMarker, clearMarker, hasMarker, readWoken, claimWaiter, claimMention, gateState, subagentsBusy, audit, pruneStale, readMarker,
   writeTicket, dropTicket, setCurrentSession, currentSession,
 } from './wake-session.mjs';
 
@@ -84,18 +85,28 @@ async function ask(after) {
   return unwrap(await readJsonBody(res));
 }
 
+const real = (path) => { try { return realpathSync(path); } catch { return path; } };
+
+/** A message arrived that this session is not free to be woken for yet. */
+let held = false;
+
 /**
  * A message arrived. Wake the session if it is idle and the message is from
  * an allowlisted sender; if a turn is running, leave a note for wake-inject.
- * Returns only when there is nothing to wake for.
+ * Returns only when there is nothing to wake for, or not yet (`held`).
  */
 async function onChange() {
+  held = false;
   if (!stillMine()) process.exit(0);
   if (hasMarker(sessionId, 'busy')) {
     setMarker(sessionId, 'pending');
     return;
   }
   if (!settings.wakes) return;
+  // The user's turn is over but a subagent it started is still at work. The
+  // tool gate restricts the whole session, so waking now would stop that work.
+  // Asked again after every wait until the subagent is done.
+  if (settings.tier !== 'act' && subagentsBusy(sessionId)) { held = true; return; }
 
   const res = await client.get('/api/v2/work');
   if (!res.ok) return;
@@ -112,8 +123,14 @@ async function onChange() {
   // types, as it would be with waking off.
   const skip = (reason) => audit({ event: 'wake-skipped', reason, session: sessionId, agent: client.agentName, senders });
   if (!budget.allowed) return skip('hourly limit');
-  if (settings.tier !== 'act' && !gateInstalled(hookInput.cwd)) return skip('tool gate hook not installed');
-  if (settings.tier !== 'act' && !projectFolder(hookInput.cwd, homedir())) return skip('session is not in a project folder');
+  if (settings.tier !== 'act') {
+    // The home folder and the session's folder can each be reached by a link.
+    const homes = [homedir(), real(homedir())];
+    if (!projectFolder(hookInput.cwd, homes) || !projectFolder(real(hookInput.cwd), homes)) return skip('session is not in a project folder');
+    const gate = gateState(hookInput.cwd);
+    if (gate === 'missing') return skip('tool gate hook not installed');
+    if (gate !== 'ok') return skip('tool gate hook does not work; run "npx airchat" to repair it');
+  }
 
   // Mark the session woken BEFORE anything else, and check it took: the gate
   // reads this file, so a wake without it would be an unrestricted turn. The
@@ -141,7 +158,7 @@ async function onChange() {
   writeJson(wakeFile, { wakes: [...budget.recent, now] });
   audit({ event: 'wake', session: sessionId, agent: client.agentName, tier: settings.tier, senders, messages: candidates.length });
 
-  process.stderr.write(wakePreface(settings.tier, ticket) + formatWork({ mentions: candidates }) + '\n');
+  process.stderr.write(wakePreface(settings.tier, ticket) + withoutFileReferences(formatWork({ mentions: candidates })) + '\n');
   process.exit(2);
 }
 
@@ -172,7 +189,7 @@ while (Date.now() - started < MAX_LIFETIME_MS && stillMine()) {
     // the Stop hook's to show; it runs alongside this script. The exception
     // is a session still in a woken state: the Stop hook shows it nothing, so
     // messages that arrived during the woken turn are looked for here.
-    if (first ? readWoken(sessionId) !== null : answer.changed) await onChange();
+    if (first ? readWoken(sessionId) !== null : answer.changed || held) await onChange();
   } catch {
     await sleep(backoff);
     backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);

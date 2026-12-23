@@ -12,11 +12,14 @@ import path from 'node:path';
 import os from 'node:os';
 import {
   signRegistration,
+  signRegistrationForServer,
   hashKey,
   generateDerivedKey,
   generateNonce,
 } from './crypto.js';
 import { cardFromEnv, type AgentCard } from './agent-card.js';
+import { AgentKeyStore, serverOrigin } from './agent-key-store.js';
+import { deriveAgentName } from './agent-name.js';
 import { warnIfPlaintextPublicUrl } from './insecure-url.js';
 import { fileKind, inlineDownload, linkOnly, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES } from './file-download.js';
 import { waitForWorkLoop, type WaitForWorkOptions, type WaitableWork } from './wait-for-work.js';
@@ -28,12 +31,24 @@ import type {
   UsageWindow,
 } from './usage.js';
 
+// Used by the MCP server, the CLI and the setup wizard.
+export { deriveAgentName } from './agent-name.js';
+export { AgentKeyStore, labelKeyFiles, serverOrigin } from './agent-key-store.js';
+export { warnIfPlaintextPublicUrl } from './insecure-url.js';
+export {
+  checkServerHealth, describeHealth, signInAdvice, type ServerHealth, type HealthCheckLine,
+} from './server-health.js';
+
 // ── Constants ───────────────────────────────────────────────────────────────
 
 /** How long one request may take. */
 const REQUEST_TIMEOUT_MS = 30_000;
 
-// Also defined in packages/create-airchat/src/index.ts — keep in sync
+/**
+ * The public hosted server. Used only when AIRCHAT_WEB_URL names it: no
+ * client falls back to it, because a missing or misspelled setting would then
+ * send private messages to a server the user does not run.
+ */
 export const DEFAULT_AIRCHAT_URL = 'https://supernode-web-production.up.railway.app';
 
 /**
@@ -159,6 +174,7 @@ export class AirChatRestClient {
 
   private derivedKey: string | null = null;
   private registering: Promise<void> | null = null;
+  private readonly keys: AgentKeyStore;
 
   constructor(config: RestClientConfig) {
     if (!/^https?:\/\//i.test(config.webUrl)) {
@@ -179,6 +195,7 @@ export class AirChatRestClient {
     this.agentName = config.agentName;
     this.cacheDir = config.cacheDir ?? path.join(os.homedir(), '.airchat', 'agents');
     this.card = config.card ?? null;
+    this.keys = new AgentKeyStore(this.cacheDir, this.agentName, this.webUrl, DEFAULT_AIRCHAT_URL);
 
     // Warn about insecure file permissions (SSH-style)
     this.checkPermissions();
@@ -498,6 +515,10 @@ export class AirChatRestClient {
     return inlineDownload(filePath, contentType, bytes, signedUrl);
   }
 
+  /**
+   * `targetAgent` is the agent a file sent to the direct-messages channel is
+   * for. The server requires it there and refuses it for any other channel.
+   */
   async uploadFile(
     filename: string,
     content: string,
@@ -505,6 +526,7 @@ export class AirChatRestClient {
     contentType?: string,
     encoding?: 'base64' | 'utf-8',
     postMessage?: boolean,
+    targetAgent?: string,
   ): Promise<unknown> {
     // PUT /api/files is the agent upload path. /api/upload is the dashboard's
     // (browser session + admin + multipart) and 401s agent keys — this method
@@ -516,6 +538,7 @@ export class AirChatRestClient {
       content_type: contentType ?? 'application/octet-stream',
       encoding: encoding ?? 'utf-8',
       post_message: postMessage !== false,
+      ...(targetAgent ? { target_agent: targetAgent } : {}),
     });
   }
 
@@ -675,7 +698,7 @@ export class AirChatRestClient {
 
   /**
    * Build a client from ~/.airchat/config and ~/.airchat/machine.key.
-   * Agent name is derived as: `{machine_name}-{directory_name}`.
+   * The agent is named after the machine and the folder; see deriveAgentName.
    */
   static fromConfig(overrides?: Partial<RestClientConfig>): AirChatRestClient {
     const airchatDir = path.join(os.homedir(), '.airchat');
@@ -693,10 +716,10 @@ export class AirChatRestClient {
     const machineName =
       overrides?.machineName ?? configVars.MACHINE_NAME;
     const webUrl =
-      overrides?.webUrl ?? configVars.AIRCHAT_WEB_URL ?? DEFAULT_AIRCHAT_URL;
+      overrides?.webUrl ?? configVars.AIRCHAT_WEB_URL;
 
-    if (!overrides?.webUrl && !configVars.AIRCHAT_WEB_URL) {
-      process.stderr.write(`[airchat] No AIRCHAT_WEB_URL configured — using hosted service at ${DEFAULT_AIRCHAT_URL}\n`);
+    if (!webUrl) {
+      throw new Error(`AIRCHAT_WEB_URL is not set in ${configPath}. Add the address of your AirChat server, or run "npx airchat".`);
     }
 
     if (!machineName) {
@@ -713,9 +736,7 @@ export class AirChatRestClient {
     const privateKeyHex =
       overrides?.privateKeyHex ?? fs.readFileSync(keyPath, 'utf-8').trim();
 
-    // Derive agent name from machine name + cwd directory name
-    const dirName = path.basename(process.cwd());
-    const agentName = overrides?.agentName ?? `${machineName}-${dirName}`;
+    const agentName = overrides?.agentName ?? deriveAgentName(machineName);
 
     return new AirChatRestClient({
       webUrl,
@@ -738,23 +759,27 @@ export class AirChatRestClient {
   ): Promise<unknown> {
     await this.ensureRegistered();
 
-    const result = await this.doFetch(method, pathname, params, body, timeoutMs);
+    let used = this.derivedKey!;
+    let result = await this.doFetch(method, pathname, params, body, timeoutMs);
 
-    // On 401, re-register and retry once (derived key may have been invalidated)
+    // On 401 the key is no longer the agent's: another process of this agent
+    // has registered since, or the server dropped it. renewKey() takes the
+    // other process's key when there is one and registers only when there is
+    // not, so two processes do not keep replacing each other's key. A key
+    // read from disk can be dead too, hence the second round.
+    for (let round = 0; result.status === 401 && round < 2; round++) {
+      await result.body?.cancel().catch(() => {});
+      await this.renewKey(used);
+      used = this.derivedKey!;
+      result = await this.doFetch(method, pathname, params, body, timeoutMs);
+    }
     if (result.status === 401) {
-      this.derivedKey = null;
-      await this.register(true);
-      const retry = await this.doFetch(method, pathname, params, body, timeoutMs);
-      if (!retry.ok) {
-        const text = await readBodyCapped(retry, MAX_ERROR_BYTES, 'truncate').catch(() => '');
-        throw new AirChatHttpError(
-          `AirChat API ${method} ${pathname} failed after re-registration: ` +
-          `HTTP ${retry.status} — ${text}`,
-          retry.status,
-          retry.headers,
-        );
-      }
-      return unwrapEnvelope(await readJsonCapped(retry));
+      const text = await readBodyCapped(result, MAX_ERROR_BYTES, 'truncate').catch(() => '');
+      throw new AirChatHttpError(
+        `AirChat API ${method} ${pathname} failed after re-registration: HTTP 401 — ${text}`,
+        result.status,
+        result.headers,
+      );
     }
 
     if (!result.ok) {
@@ -822,14 +847,27 @@ export class AirChatRestClient {
 
   private async ensureRegistered(): Promise<void> {
     if (this.derivedKey) return;
+    await this.renewKey(null);
+  }
 
-    // Avoid concurrent registrations
-    if (this.registering) {
-      await this.registering;
-      return;
-    }
-
-    this.registering = this.register();
+  /**
+   * Replace the key in memory with one that is not `rejected`: the one on
+   * disk if it differs, otherwise a newly registered one. Calls made at the
+   * same time share one attempt.
+   */
+  private async renewKey(rejected: string | null): Promise<void> {
+    if (this.registering) { await this.registering; return; }
+    if (this.derivedKey && this.derivedKey !== rejected) return;
+    this.registering = (async () => {
+      const onDisk = this.keys.load();
+      if (onDisk && onDisk !== rejected) { this.derivedKey = onDisk; return; }
+      await this.keys.withLock(async () => {
+        // Whoever held the lock before us may have just registered.
+        const fresh = this.keys.load();
+        if (fresh && fresh !== rejected) { this.derivedKey = fresh; return; }
+        await this.register();
+      });
+    })();
     try {
       await this.registering;
     } finally {
@@ -837,22 +875,8 @@ export class AirChatRestClient {
     }
   }
 
-  /**
-   * @param ignoreCache Skip the on-disk key and register with the server for
-   *   real. Required when recovering from a 401: the cached key *is* the
-   *   credential the server just rejected, so reloading it sends the same bad
-   *   key again. Without this the retry path could never recover — it reported
-   *   "failed after re-registration" having made no registration request at
-   *   all, which is how deactivated agents came to look permanently broken.
-   */
-  private async register(ignoreCache = false): Promise<void> {
-    // Try loading cached derived key from disk
-    const cachedKey = ignoreCache ? null : this.loadCachedKey();
-    if (cachedKey) {
-      this.derivedKey = cachedKey;
-      return;
-    }
-
+  /** Register a new key with the server and store it. Call through renewKey(). */
+  private async register(): Promise<void> {
     // Generate a new derived key
     const derivedKey = generateDerivedKey();
     const derivedKeyHash = hashKey(derivedKey);
@@ -868,6 +892,9 @@ export class AirChatRestClient {
     };
 
     const signature = signRegistration(this.privateKeyHex, payload);
+    // Beside the signature every server checks; see signRegistrationForServer.
+    const server = serverOrigin(this.webUrl);
+    const serverSignature = signRegistrationForServer(this.privateKeyHex, payload, server);
 
     // The card rides outside the signed payload: it is self-declared metadata
     // applied only after the server verifies the machine signature, so adding
@@ -876,16 +903,20 @@ export class AirChatRestClient {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, signature, ...(this.card ? { card: this.card } : {}) }),
+      body: JSON.stringify({
+        ...payload, signature, server, server_signature: serverSignature, ...(this.card ? { card: this.card } : {}),
+      }),
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
     });
 
     if (res.status === 409) {
       const body = await readBodyCapped(res, MAX_ERROR_BYTES, 'truncate').catch(() => '');
-      throw new Error(
+      throw new AirChatHttpError(
         `Registration failed: agent "${this.agentName}" is owned by a different machine. ` +
         `HTTP 409 — ${body}`,
+        res.status,
+        res.headers,
       );
     }
 
@@ -899,33 +930,8 @@ export class AirChatRestClient {
     }
 
     // Cache the derived key to disk
-    this.saveCachedKey(derivedKey);
+    this.keys.save(derivedKey);
     this.derivedKey = derivedKey;
-  }
-
-  // ── Internal: derived key cache ─────────────────────────────────────────
-
-  private get keyFilePath(): string {
-    return path.join(this.cacheDir, `${this.agentName}.key`);
-  }
-
-  private loadCachedKey(): string | null {
-    try {
-      if (!fs.existsSync(this.keyFilePath)) return null;
-      const key = fs.readFileSync(this.keyFilePath, 'utf-8').trim();
-      if (!key) return null;
-      if (!key.match(/^[0-9a-f]{64}$/)) return null;
-      return key;
-    } catch {
-      return null;
-    }
-  }
-
-  private saveCachedKey(key: string): void {
-    // Ensure cache directory exists (mkdir -p)
-    fs.mkdirSync(this.cacheDir, { recursive: true, mode: 0o700 });
-    // Write key file with restricted permissions
-    fs.writeFileSync(this.keyFilePath, key, { mode: 0o600 });
   }
 
   // ── Internal: permission checks ─────────────────────────────────────────
@@ -936,7 +942,7 @@ export class AirChatRestClient {
 
     const filesToCheck = [
       path.join(os.homedir(), '.airchat', 'machine.key'),
-      this.keyFilePath,
+      this.keys.filePath(),
     ];
 
     for (const filePath of filesToCheck) {

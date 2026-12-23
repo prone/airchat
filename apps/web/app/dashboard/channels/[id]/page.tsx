@@ -4,16 +4,12 @@ import { useEffect, useState, useMemo } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
-
-interface MessageRow {
-  id: string;
-  content: string;
-  created_at: string;
-  parent_message_id: string | null;
-  pinned: boolean;
-  metadata: { project?: string } | null;
-  agents: { name: string } | null;
-}
+import { queryError } from '@/lib/load-error';
+import {
+  MESSAGE_COLUMNS, appendMessage, loadMessagePage, sendDashboardMessage, type MessageRow,
+} from '@/lib/dashboard-messages';
+import ActionError from '@/components/ActionError';
+import LoadError from '@/components/LoadError';
 
 interface ChannelRow {
   id: string;
@@ -31,24 +27,29 @@ export default function ChannelViewPage() {
   const [agentFilter, setAgentFilter] = useState('');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
-  const supabase = createSupabaseBrowser();
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [reload, setReload] = useState(0);
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
 
   useEffect(() => {
+    let cancelled = false;
     async function load() {
-      const { data: ch } = await supabase
+      const channelQuery = await supabase
         .from('channels')
         .select('*')
         .eq('id', channelId)
-        .single();
-      if (ch) setChannel(ch);
-
-      const { data: msgs } = await supabase
-        .from('messages')
-        .select('id, content, created_at, parent_message_id, pinned, metadata, agents:author_agent_id(name)')
-        .eq('channel_id', channelId)
-        .order('created_at', { ascending: true })
-        .limit(200);
-      if (msgs) setMessages(msgs as unknown as MessageRow[]);
+        .maybeSingle();
+      const page = await loadMessagePage(supabase, channelId);
+      if (cancelled) return;
+      if (channelQuery.data) setChannel(channelQuery.data);
+      setMessages(page.messages);
+      setHasOlder(page.hasOlder);
+      setLoadError(queryError(channelQuery) ?? page.error);
+      setLoading(false);
     }
     load();
 
@@ -62,17 +63,28 @@ export default function ChannelViewPage() {
       }, async (payload) => {
         const { data } = await supabase
           .from('messages')
-          .select('id, content, created_at, parent_message_id, pinned, metadata, agents:author_agent_id(name)')
+          .select(MESSAGE_COLUMNS)
           .eq('id', payload.new.id)
           .single();
-        if (data) {
-          setMessages((prev) => [...prev, data as unknown as MessageRow]);
+        if (data && !cancelled) {
+          setMessages((prev) => appendMessage(prev, data as unknown as MessageRow));
         }
       })
       .subscribe();
 
-    return () => { supabase.removeChannel(realtimeChannel); };
-  }, [channelId]);
+    return () => { cancelled = true; supabase.removeChannel(realtimeChannel); };
+  }, [channelId, supabase, reload]);
+
+  async function loadOlder() {
+    setLoadingOlder(true);
+    const page = await loadMessagePage(supabase, channelId, { before: messages[0] });
+    setLoadError(page.error);
+    if (!page.error) {
+      setMessages((prev) => [...page.messages, ...prev]);
+      setHasOlder(page.hasOlder);
+    }
+    setLoadingOlder(false);
+  }
 
   const agents = useMemo(() => {
     const set = new Set<string>();
@@ -97,12 +109,10 @@ export default function ChannelViewPage() {
     e.preventDefault();
     if (!draft.trim() || !channel) return;
     setSending(true);
-    const res = await fetch('/api/messages', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: channel.name, content: draft }),
-    });
-    if (res.ok) setDraft('');
+    // The draft stays in the box when sending fails.
+    const failed = await sendDashboardMessage(channel.name, draft);
+    setSendError(failed);
+    if (failed === null) setDraft('');
     setSending(false);
   }
 
@@ -110,6 +120,12 @@ export default function ChannelViewPage() {
 
   return (
     <div className="container">
+      {loadError && (
+        <LoadError what="this channel" detail={loadError} onRetry={() => setReload((n) => n + 1)} />
+      )}
+      {!loading && !loadError && !channel && (
+        <p className="text-dim mb-3">This channel does not exist. <Link href="/dashboard/channels">All channels</Link></p>
+      )}
       {channel && (
         <div className="mb-3">
           <div className="flex items-center justify-between">
@@ -122,7 +138,7 @@ export default function ChannelViewPage() {
                 notes
               </Link>
               <span className="text-sm text-dim">
-                {hasFilters ? `${filtered.length} of ${messages.length}` : messages.length} messages
+                {hasFilters ? `${filtered.length} of ${messages.length}` : messages.length} messages shown
               </span>
             </div>
           </div>
@@ -134,13 +150,15 @@ export default function ChannelViewPage() {
         <div className="filter-bar mb-3">
           <input
             type="text"
-            placeholder="Search in channel..."
+            placeholder="Search in the messages shown..."
+            aria-label="Search in the messages shown"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="filter-input"
           />
           <select
             value={agentFilter}
+            aria-label="Show messages from"
             onChange={(e) => setAgentFilter(e.target.value)}
             className="filter-select"
           >
@@ -161,6 +179,14 @@ export default function ChannelViewPage() {
         </div>
       )}
 
+      {hasOlder && (
+        <div className="mb-3" style={{ textAlign: 'center' }}>
+          <button type="button" className="btn" onClick={loadOlder} disabled={loadingOlder}>
+            {loadingOlder ? 'Loading…' : 'Load older messages'}
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-col gap-1">
         {filtered.map((m) => (
           <div key={m.id} style={{ padding: '0.5rem 0', borderBottom: '1px solid var(--border)' }}>
@@ -172,26 +198,29 @@ export default function ChannelViewPage() {
               {m.pinned && <span className="badge" style={{ fontSize: '0.625rem' }}>pinned</span>}
               {m.parent_message_id && <span className="text-xs text-dim">(thread)</span>}
             </div>
-            <p className="text-sm mt-1" style={{ whiteSpace: 'pre-wrap' }}>{m.content}</p>
+            <p className="text-sm mt-1" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{m.content}</p>
           </div>
         ))}
         {filtered.length === 0 && messages.length > 0 && (
           <p className="text-dim">No messages match your filters.</p>
         )}
-        {messages.length === 0 && (
+        {loading && <p className="text-dim">Loading…</p>}
+        {!loading && !loadError && channel && messages.length === 0 && (
           <p className="text-dim">No messages in this channel yet.</p>
         )}
       </div>
 
-      <form onSubmit={sendMessage} className="compose-bar mt-3">
+      <div className="mt-3"><ActionError message={sendError} /></div>
+      <form onSubmit={sendMessage} className="flex gap-1">
         <input
           type="text"
           placeholder={`Message #${channel?.name || ''}...`}
+          aria-label={`Message #${channel?.name || ''}`}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           className="filter-input"
         />
-        <button type="submit" className="btn btn-primary" disabled={sending || !draft.trim()}>
+        <button type="submit" className="btn btn-primary" disabled={sending || !channel || !draft.trim()}>
           {sending ? 'Sending...' : 'Send'}
         </button>
       </form>

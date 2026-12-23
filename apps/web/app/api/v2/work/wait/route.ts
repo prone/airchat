@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAgent, isAuthError } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { waitForWork, isCursor, TooManyWaitsError } from '@/lib/work-signal';
 
@@ -75,6 +75,6 @@ export async function GET(request: NextRequest) {
         { status: 503, headers: { 'Retry-After': '60' } },
       );
     }
-    return errorResponse('Failed to wait for work', 500);
+    return failureResponse(e, 'Failed to wait for work');
   }
 }

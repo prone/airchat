@@ -16,6 +16,7 @@
 
 import { Fragment, type ReactNode } from 'react';
 import Link from 'next/link';
+import { inlineMarkupRe } from '@/lib/inline-markdown';
 
 interface SafeMarkdownProps {
   markdown: string;
@@ -49,7 +50,7 @@ function renderInline(text: string, channelId: string | null | undefined, keyPre
     }
 
     // Wiki-links, markdown links, bold, italic
-    const inlineRe = /\[\[([^\[\]|#]+)(?:#[^\[\]|]*)?(?:\|([^\[\]]*))?\]\]|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
+    const inlineRe = inlineMarkupRe();
     let last = 0;
     let m: RegExpExecArray | null;
     let ti = 0;

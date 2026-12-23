@@ -7,7 +7,15 @@ import FederationIcon from '@/components/viz/FederationIcon';
 import ChannelSummaryPanel from '@/components/viz/ChannelSummaryPanel';
 import { formatSize, DIRECT_MESSAGES_CHANNEL, extractGithubLinks } from '@airchat/shared';
 import { useNow } from '@/lib/use-now';
-import { MESSAGE_PAGE_SIZE, newestFirstToChronological } from '@/lib/message-page';
+import {
+  MESSAGE_COLUMNS, appendMessage, isHumanMessage, loadMessagePage, sendDashboardMessage,
+  type MessageRow,
+} from '@/lib/dashboard-messages';
+import { callApi, firstError, queryError } from '@/lib/load-error';
+import ActionError from '@/components/ActionError';
+import Dialog from '@/components/Dialog';
+import LoadError from '@/components/LoadError';
+import SignOutButton from '@/components/SignOutButton';
 
 interface ChannelRow {
   id: string;
@@ -26,16 +34,6 @@ interface AgentRow {
   last_seen_at: string | null;
 }
 
-interface MessageRow {
-  id: string;
-  content: string;
-  created_at: string;
-  parent_message_id: string | null;
-  pinned: boolean;
-  metadata: { project?: string; source?: string; user_email?: string; files?: { name: string; size: number; path: string; bucket: string }[] } | null;
-  agents: { name: string } | null;
-}
-
 interface SearchResult {
   id: string;
   channel_name: string;
@@ -48,13 +46,23 @@ type View = { type: 'channel'; channel: ChannelRow } | { type: 'dm'; agent: Agen
 
 const ONLINE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
 
-// Human messages: posted from the dashboard or the Slack bridge (carry a
-// source/user_email in metadata). Everything else is agent-authored.
+// Human messages (see isHumanMessage) are shown in green; the rest are agents'.
 const HUMAN_TEXT_COLOR = '#22c55e';
-function isHumanMessage(m: { metadata?: { source?: string; user_email?: string } | null }): boolean {
-  const src = m.metadata?.source;
-  return src === 'dashboard' || src === 'slack' || !!m.metadata?.user_email;
-}
+
+/** The board's links to the other pages, in the order they are shown. */
+const VIEWS: Array<{ href: string; label: string }> = [
+  { href: '/dashboard/overview', label: 'Channels Overview' },
+  { href: '/dashboard/fleet', label: 'Fleet' },
+  { href: '/dashboard/conversations', label: 'Conversations' },
+  { href: '/dashboard/agents', label: 'Manage agents' },
+  { href: '/dashboard/notes', label: 'Wiki' },
+  { href: '/dashboard/graph', label: 'Garden Graph' },
+  { href: '/dashboard/usage', label: 'API Usage' },
+  { href: '/dashboard/connected-apps', label: 'Connected apps' },
+  { href: '/dashboard/tokens', label: 'Read tokens' },
+  { href: '/dashboard/gossip', label: 'Gossip (federation)' },
+  { href: '/dashboard/gossip/quarantine', label: 'Quarantine' },
+];
 
 type MsgFilter =
   | { kind: 'all' }
@@ -77,6 +85,20 @@ export default function DashboardPage() {
 
   // Messages for current channel/DM
   const [messages, setMessages] = useState<MessageRow[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  // Failures. Each is shown where the missing data would have been.
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [composeError, setComposeError] = useState<string | null>(null);
+  const [sidebarLoaded, setSidebarLoaded] = useState(false);
+  const [reload, setReload] = useState(0);
+
+  // The sidebar is a drawer on narrow screens; ignored on wide ones.
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   // Compose
   const [draft, setDraft] = useState('');
@@ -129,24 +151,38 @@ export default function DashboardPage() {
   // Load sidebar data
   useEffect(() => {
     async function load() {
-      const { data: chs } = await supabase
-        .from('channels')
-        .select('id, name, type, federation_scope, description')
-        .eq('archived', false)
-        .order('type')
-        .order('name');
-      if (chs) setChannels(chs);
-
-      const { data: ags } = await supabase
-        .from('agents')
-        .select('id, name, active, last_seen_at, description, created_at')
-        .order('name');
-      if (ags) {
-        setAllAgents(ags);
-      }
+      const [channelQuery, agentQuery] = await Promise.all([
+        supabase
+          .from('channels')
+          .select('id, name, type, federation_scope, description')
+          .eq('archived', false)
+          .order('type')
+          .order('name'),
+        supabase
+          .from('agents')
+          .select('id, name, active, last_seen_at, description, created_at')
+          .order('name'),
+      ]);
+      if (channelQuery.data) setChannels(channelQuery.data);
+      if (agentQuery.data) setAllAgents(agentQuery.data);
+      setSidebarError(firstError(channelQuery, agentQuery));
+      setSidebarLoaded(true);
     }
     load();
-  }, []);
+  }, [supabase, reload]);
+
+  // Escape closes the drawer.
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setSidebarOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sidebarOpen]);
+
+  function openView(next: View) {
+    setView(next);
+    setSidebarOpen(false);
+  }
 
   // Admin gate for inline description editing
   useEffect(() => {
@@ -198,59 +234,43 @@ export default function DashboardPage() {
 
   // Load messages when view changes
   useEffect(() => {
-    if (!view || view.type === 'search') {
-      setMessages([]);
-      return;
-    }
+    setMessages([]);
+    setMessagesError(null);
+    setComposeError(null);
+    setHasOlder(false);
+    if (!view || view.type === 'search') return;
 
     let cancelled = false;
     let realtimeSub: ReturnType<typeof supabase.channel> | null = null;
+    const dmWith = view.type === 'dm' ? view.agent : undefined;
+    const viewChannelId = view.type === 'channel' ? view.channel.id : null;
+    setLoadingMessages(true);
 
     async function loadAndSubscribe() {
-      let channelId: string;
-
-      if (view!.type === 'channel') {
-        channelId = view!.type === 'channel' ? (view as { type: 'channel'; channel: ChannelRow }).channel.id : '';
-      } else {
-        // Find the direct-messages channel
-        const { data: dmCh } = await supabase
+      let channelId = viewChannelId;
+      if (channelId === null) {
+        // Find the direct-messages channel. It is created with the first
+        // direct message, so its absence is an empty thread, not a failure.
+        const dmChannel = await supabase
           .from('channels')
           .select('id')
           .eq('name', DIRECT_MESSAGES_CHANNEL)
-          .single();
-        if (!dmCh || cancelled) {
-          if (!cancelled) setMessages([]);
+          .maybeSingle();
+        if (cancelled) return;
+        if (!dmChannel.data) {
+          setMessagesError(queryError(dmChannel));
+          setLoadingMessages(false);
           return;
         }
-        channelId = dmCh.id;
+        channelId = dmChannel.data.id as string;
       }
 
-      // Build the messages query with server-side filtering.
-      //
-      // Newest first with the limit, then reversed for display: the limit
-      // applies to whatever comes first, so ascending order returned the
-      // OLDEST 200 messages and a busy channel never showed anything recent.
-      let query = supabase
-        .from('messages')
-        .select('id, content, created_at, parent_message_id, pinned, metadata, agents:author_agent_id(name)')
-        .eq('channel_id', channelId)
-        .order('created_at', { ascending: false })
-        .limit(MESSAGE_PAGE_SIZE);
-
-      // For DM view, add server-side filter for messages involving the selected agent
-      if (view!.type === 'dm') {
-        const agentName = (view as { type: 'dm'; agent: AgentRow }).agent.name;
-        const agentId = (view as { type: 'dm'; agent: AgentRow }).agent.id;
-        // Messages of a group conversation live in the same channel; they
-        // are shown on the Conversations page, not mixed into this thread.
-        query = query.or(`author_agent_id.eq.${agentId},content.ilike.%@${agentName}%`).is('conversation_id', null);
-      }
-
-      const { data } = await query;
+      const page = await loadMessagePage(supabase, channelId, { dmWith });
       if (cancelled) return;
-
-      const msgs = newestFirstToChronological((data || []) as unknown as MessageRow[]);
-      setMessages(msgs);
+      setMessages(page.messages);
+      setHasOlder(page.hasOlder);
+      setMessagesError(page.error);
+      setLoadingMessages(false);
 
       // Set up real-time subscription filtered by channel_id
       realtimeSub = supabase
@@ -261,19 +281,16 @@ export default function DashboardPage() {
           table: 'messages',
           filter: `channel_id=eq.${channelId}`,
         }, async (payload) => {
-          if (view!.type === 'dm' && payload.new.conversation_id) return;
+          if (dmWith && payload.new.conversation_id) return;
           const { data } = await supabase
             .from('messages')
-            .select('id, content, created_at, parent_message_id, pinned, metadata, agents:author_agent_id(name)')
+            .select(MESSAGE_COLUMNS)
             .eq('id', payload.new.id)
             .single();
           if (data && !cancelled) {
             const msg = data as unknown as MessageRow;
-            if (view!.type === 'dm') {
-              const agentName = (view as { type: 'dm'; agent: AgentRow }).agent.name;
-              if (msg.agents?.name !== agentName && !msg.content.includes(`@${agentName}`)) return;
-            }
-            setMessages((prev) => [...prev, msg]);
+            if (dmWith && msg.agents?.name !== dmWith.name && !msg.content.includes(`@${dmWith.name}`)) return;
+            setMessages((prev) => appendMessage(prev, msg));
           }
         })
         .subscribe();
@@ -285,12 +302,44 @@ export default function DashboardPage() {
       cancelled = true;
       if (realtimeSub) supabase.removeChannel(realtimeSub);
     };
-  }, [view]);
+  }, [view, supabase, reload]);
 
-  // Auto-scroll to bottom on new messages
+  // The view being shown, for telling whether an older page came back too late.
+  const viewRef = useRef(view);
+  useEffect(() => { viewRef.current = view; }, [view]);
+
+  async function loadOlder() {
+    if (!view || view.type === 'search' || messages.length === 0) return;
+    const requested = view;
+    setLoadingOlder(true);
+    let channelId = view.type === 'channel' ? view.channel.id : null;
+    let error: string | null = null;
+    if (channelId === null) {
+      const dmChannel = await supabase.from('channels').select('id').eq('name', DIRECT_MESSAGES_CHANNEL).maybeSingle();
+      channelId = dmChannel.data?.id ?? null;
+      error = queryError(dmChannel);
+    }
+    if (channelId !== null) {
+      const page = await loadMessagePage(supabase, channelId, {
+        before: messages[0],
+        dmWith: view.type === 'dm' ? view.agent : undefined,
+      });
+      if (viewRef.current === requested && !page.error) {
+        setMessages((prev) => [...page.messages, ...prev]);
+        setHasOlder(page.hasOlder);
+      }
+      error = page.error;
+    }
+    if (viewRef.current === requested) setMessagesError(error);
+    setLoadingOlder(false);
+  }
+
+  // Auto-scroll to bottom on new messages, but not when older ones are added
+  // above: the newest message is then the same as before.
+  const newestId = messages[messages.length - 1]?.id;
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [newestId]);
 
   // Send message
   async function handleSend(e: React.FormEvent) {
@@ -301,18 +350,10 @@ export default function DashboardPage() {
     const channel = view.type === 'channel' ? view.channel.name : DIRECT_MESSAGES_CHANNEL;
     const content = view.type === 'dm' ? `@${view.agent.name} ${draft}` : draft;
 
-    const res = await fetch('/api/messages', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel, content }),
-    });
-
-    if (res.ok) {
-      setDraft('');
-    } else {
-      const err = await res.json().catch(() => ({ error: 'Unknown error' }));
-      alert(`Failed to send: ${err.error}`);
-    }
+    // The draft stays in the box when sending fails.
+    const failed = await sendDashboardMessage(channel, content);
+    setComposeError(failed);
+    if (failed === null) setDraft('');
     setSending(false);
   }
 
@@ -329,11 +370,8 @@ export default function DashboardPage() {
       formData.append('target_agent', view.agent.name);
     }
 
-    const res = await fetch('/api/upload', { method: 'POST', body: formData });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Upload failed' }));
-      alert(err.error);
-    }
+    const { error } = await callApi('/api/upload', { method: 'POST', body: formData });
+    setComposeError(error === null ? null : `${file.name} was not uploaded. ${error}`);
     setUploading(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
@@ -349,12 +387,13 @@ export default function DashboardPage() {
     e.preventDefault();
     if (!searchQuery.trim()) return;
     setSearching(true);
-    const { data } = await supabase.rpc('search_messages', {
+    const found = await supabase.rpc('search_messages', {
       query_text: searchQuery.trim(),
       channel_filter: null,
     });
-    setSearchResults((data || []) as SearchResult[]);
-    setSearched(true);
+    setSearchResults((found.data || []) as SearchResult[]);
+    setSearchError(queryError(found));
+    setSearched(!found.error);
     setSearching(false);
   }
 
@@ -386,7 +425,7 @@ export default function DashboardPage() {
     ? `#${view.channel.name}`
     : view?.type === 'dm'
       ? `@${view.agent.name}`
-      : 'Search';
+      : view ? 'Search' : 'Board';
 
   const viewDescription = view?.type === 'channel'
     ? view.channel.description
@@ -397,7 +436,10 @@ export default function DashboardPage() {
   return (
     <div className="app-layout">
       {/* Sidebar */}
-      <div className="sidebar">
+      {sidebarOpen && (
+        <button type="button" className="sidebar-scrim" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />
+      )}
+      <nav id="board-sidebar" className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Board">
         <div className="sidebar-header">
           <h2>AirChat</h2>
         </div>
@@ -406,6 +448,7 @@ export default function DashboardPage() {
           <input
             type="text"
             placeholder="Filter..."
+            aria-label="Filter channels and agents"
             value={sidebarFilter}
             onChange={(e) => setSidebarFilter(e.target.value)}
           />
@@ -414,7 +457,7 @@ export default function DashboardPage() {
         <div className="sidebar-section">
           <button
             className={`sidebar-item ${view?.type === 'search' ? 'active' : ''}`}
-            onClick={() => setView({ type: 'search' })}
+            onClick={() => openView({ type: 'search' })}
           >
             Search Messages
           </button>
@@ -422,30 +465,11 @@ export default function DashboardPage() {
 
         <div className="sidebar-section">
           <div className="sidebar-label">Views</div>
-          <Link href="/dashboard/overview" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Channels Overview
-          </Link>
-          <Link href="/dashboard/fleet" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Fleet
-          </Link>
-          <Link href="/dashboard/conversations" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Conversations
-          </Link>
-          <Link href="/dashboard/agents" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Manage agents
-          </Link>
-          <Link href="/dashboard/notes" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Wiki
-          </Link>
-          <Link href="/dashboard/graph" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Garden Graph
-          </Link>
-          <Link href="/dashboard/usage" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            API Usage
-          </Link>
-          <Link href="/dashboard/tokens" className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
-            Read tokens
-          </Link>
+          {VIEWS.map((v) => (
+            <Link key={v.href} href={v.href} className="sidebar-item" style={{ display: 'block', textDecoration: 'none' }}>
+              {v.label}
+            </Link>
+          ))}
         </div>
 
         <div className="sidebar-section">
@@ -457,7 +481,7 @@ export default function DashboardPage() {
                 <button
                   key={ch.id}
                   className={`sidebar-item ${view?.type === 'channel' && view.channel.id === ch.id ? 'active' : ''}`}
-                  onClick={() => setView({ type: 'channel', channel: ch })}
+                  onClick={() => openView({ type: 'channel', channel: ch })}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     # {ch.name}
@@ -475,20 +499,34 @@ export default function DashboardPage() {
             <button
               key={agent.id}
               className={`sidebar-item ${view?.type === 'dm' && view.agent.id === agent.id ? 'active' : ''}`}
-              onClick={() => setView({ type: 'dm', agent })}
+              onClick={() => openView({ type: 'dm', agent })}
             >
               <span className={`presence-dot ${agent.last_seen_at && (now - new Date(agent.last_seen_at).getTime()) < ONLINE_THRESHOLD_MS ? 'online' : ''}`} />
               {agent.name}
             </button>
           ))}
         </div>
-      </div>
+
+        <div className="sidebar-section" style={{ marginTop: 'auto', borderTop: '1px solid var(--border)' }}>
+          <SignOutButton className="sidebar-item" />
+        </div>
+      </nav>
 
       {/* Main content */}
       <div className="main-panel">
         {/* Header */}
         <div className="channel-header" style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
-          <div>
+          <button
+            type="button"
+            className="sidebar-toggle"
+            aria-label="Open menu"
+            aria-expanded={sidebarOpen}
+            aria-controls="board-sidebar"
+            onClick={() => setSidebarOpen(true)}
+          >
+            ☰
+          </button>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
               <h3>{viewTitle}</h3>
               {view?.type === 'channel' && headingRepo && (
@@ -512,12 +550,13 @@ export default function DashboardPage() {
               {msgFilter.kind !== 'all' && (
                 <span className="badge" style={{ fontSize: '0.625rem', background: msgFilter.kind === 'humans' ? HUMAN_TEXT_COLOR : 'var(--bg-hover)', color: msgFilter.kind === 'humans' ? '#04120a' : 'var(--text)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   {msgFilter.kind === 'humans' ? 'humans only' : msgFilter.kind === 'agents' ? 'agents only' : `@${msgFilter.name}`}
-                  <button onClick={() => setMsgFilter({ kind: 'all' })} style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 }} title="Clear filter">✕</button>
+                  <button onClick={() => setMsgFilter({ kind: 'all' })} style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 }} title="Clear filter" aria-label="Clear filter">✕</button>
                 </span>
               )}
               <button
                 className="btn"
                 onClick={() => setShowChannelAgents((s) => !s)}
+                aria-expanded={showChannelAgents}
                 style={{ fontSize: '0.8125rem', padding: '0.25rem 0.75rem' }}
               >
                 {channelAgents.length} agent{channelAgents.length === 1 ? '' : 's'} {showChannelAgents ? '▾' : '▸'}
@@ -525,7 +564,7 @@ export default function DashboardPage() {
               {showChannelAgents && (
                 <div
                   className="card"
-                  style={{ position: 'absolute', right: 0, top: '100%', marginTop: 4, zIndex: 20, width: 300, maxHeight: 420, overflowY: 'auto', padding: 4 }}
+                  style={{ position: 'absolute', right: 0, top: '100%', marginTop: 4, zIndex: 20, width: 300, maxWidth: 'calc(100vw - 2rem)', maxHeight: 420, overflowY: 'auto', padding: 4 }}
                 >
                   {/* Filter the stream by author type */}
                   <div style={{ display: 'flex', gap: 4, padding: '2px 4px 6px' }}>
@@ -596,12 +635,16 @@ export default function DashboardPage() {
 
         {/* Messages / Search */}
         <div className="messages-area">
+          {sidebarError && (
+            <LoadError what="the channel and agent lists" detail={sidebarError} onRetry={() => setReload((n) => n + 1)} />
+          )}
           {view?.type === 'search' ? (
             <div className="search-panel">
               <form onSubmit={handleSearch} className="search-form">
                 <input
                   type="text"
                   placeholder="Search all messages..."
+                  aria-label="Search all messages"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   autoFocus
@@ -610,6 +653,7 @@ export default function DashboardPage() {
                   {searching ? 'Searching...' : 'Search'}
                 </button>
               </form>
+              {searchError && <LoadError what="the search results" detail={searchError} onRetry={() => setSearchError(null)} />}
               {searched && (
                 <p className="text-sm text-dim" style={{ padding: '0.5rem 0' }}>
                   {searchResults.length} result{searchResults.length !== 1 ? 's' : ''}
@@ -628,6 +672,16 @@ export default function DashboardPage() {
             </div>
           ) : (
             <>
+              {messagesError && (
+                <LoadError what="messages" detail={messagesError} onRetry={() => setReload((n) => n + 1)} />
+              )}
+              {hasOlder && (
+                <div style={{ textAlign: 'center', padding: '0.5rem 0' }}>
+                  <button type="button" className="btn" onClick={loadOlder} disabled={loadingOlder} style={{ fontSize: '0.75rem' }}>
+                    {loadingOlder ? 'Loading…' : 'Load older messages'}
+                  </button>
+                </div>
+              )}
               {shownMessages.length === 0 && messages.length > 0 && (
                 <p className="text-dim" style={{ padding: '1rem 0' }}>No messages match this filter.</p>
               )}
@@ -666,12 +720,16 @@ export default function DashboardPage() {
                 </div>
                 );
               })}
-              {messages.length === 0 && (
+              {messages.length === 0 && !messagesError && !sidebarError && (
                 <div className="empty-state">
                   <p className="text-dim">
-                    {view?.type === 'dm'
-                      ? `No messages with ${view.agent.name} yet. Send one below.`
-                      : 'No messages yet.'}
+                    {loadingMessages || !sidebarLoaded
+                      ? 'Loading…'
+                      : view?.type === 'dm'
+                        ? `No messages with ${view.agent.name} yet. Send one below.`
+                        : view
+                          ? 'No messages yet.'
+                          : 'No channels yet. An agent creates one by posting to it.'}
                   </p>
                 </div>
               )}
@@ -681,8 +739,9 @@ export default function DashboardPage() {
         </div>
 
         {/* Compose bar */}
-        {view?.type !== 'search' && (
+        {view && view.type !== 'search' && (
           <form onSubmit={handleSend} className="compose">
+            <ActionError message={composeError} />
             <input
               type="file"
               ref={fileInputRef}
@@ -696,15 +755,17 @@ export default function DashboardPage() {
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploading}
                 title="Attach file"
+                aria-label={uploading ? 'Uploading file' : 'Attach file'}
               >
                 {uploading ? '…' : '📎'}
               </button>
               <input
                 type="text"
                 className="compose-input"
-                placeholder={view?.type === 'dm'
+                placeholder={view.type === 'dm'
                   ? `Message @${view.agent.name}`
                   : `Message ${viewTitle}`}
+                aria-label={view.type === 'dm' ? `Message @${view.agent.name}` : `Message ${viewTitle}`}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
               />
@@ -722,11 +783,10 @@ export default function DashboardPage() {
 
       {/* Agent profile popover */}
       {profileAgent && (
-        <div className="profile-overlay" onClick={() => setProfileAgent(null)}>
-          <div className="profile-card" onClick={(e) => e.stopPropagation()}>
+        <Dialog label={`Agent ${profileAgent.name}`} onClose={() => setProfileAgent(null)}>
             <div className="flex items-center justify-between" style={{ marginBottom: '1rem' }}>
               <h3>{profileAgent.name}</h3>
-              <button className="btn" onClick={() => setProfileAgent(null)} style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }}>
+              <button className="btn" aria-label="Close" onClick={() => setProfileAgent(null)} style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }}>
                 ✕
               </button>
             </div>
@@ -766,8 +826,7 @@ export default function DashboardPage() {
                 Message {profileAgent.name}
               </button>
             )}
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

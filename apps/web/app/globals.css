@@ -1,4 +1,6 @@
 :root {
+  /* Native controls, scrollbars and unstyled fields follow the dark page. */
+  color-scheme: dark;
   --bg: #0a0a0a;
   --bg-sidebar: #111111;
   --bg-card: #141414;
@@ -11,6 +13,18 @@
   --accent-hover: #2563eb;
   --danger: #ef4444;
   --success: #22c55e;
+  --warning: #f59e0b;
+  /* Fills that carry white text. --accent and --danger are for text, borders
+     and marks on the dark background; white on them is under 4.5:1. The pairs
+     are checked in lib/__tests__/contrast.test.ts. */
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
+  --danger-solid: #dc2626;
+  --danger-solid-hover: #b91c1c;
+  --danger-bg: #2a1212;
+  --warning-bg: #2a1f05;
+  --success-bg: #0f2417;
+  --text-on-border: #a8a8a8;
 }
 
 * {
@@ -96,7 +110,6 @@ a:hover { text-decoration: underline; }
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--text-dim);
-  opacity: 0.7;
 }
 
 .sidebar-item {
@@ -257,14 +270,14 @@ a:hover { text-decoration: underline; }
   width: 34px;
   height: 34px;
   border: none;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #fff;
   border-radius: 50%;
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.15s;
 }
-.compose-send:hover:not(:disabled) { background: var(--accent-hover); }
+.compose-send:hover:not(:disabled) { background: var(--accent-solid-hover); }
 .compose-send:disabled { background: var(--border); color: var(--text-dim); cursor: not-allowed; }
 
 /* ─── Search ─── */
@@ -309,22 +322,25 @@ a:hover { text-decoration: underline; }
 }
 .btn:hover { background: var(--bg-hover); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-primary { background: var(--accent); border-color: var(--accent); }
-.btn-primary:hover { background: var(--accent-hover); }
-.btn-danger { background: var(--danger); border-color: var(--danger); }
+.btn-primary { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+.btn-primary:hover { background: var(--accent-solid-hover); }
+.btn-danger { background: var(--danger-solid); border-color: var(--danger-solid); color: #fff; }
+.btn-danger:hover { background: var(--danger-solid-hover); }
 
 .badge {
   display: inline-block;
   padding: 0.125rem 0.5rem;
   border-radius: 9999px;
   font-size: 0.75rem;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: white;
 }
 .badge-dim {
   background: var(--border);
-  color: var(--text-dim);
+  color: var(--text-on-border);
 }
+.badge-danger { background: var(--danger-solid); }
+.badge-success { background: var(--success-bg); color: var(--success); }
 
 .text-dim { color: var(--text-dim); }
 .text-sm { font-size: 0.875rem; }
@@ -406,27 +422,20 @@ input, textarea, select {
 
 /* ─── Agent profile popover ─── */
 
-.profile-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-}
-
 .profile-card {
+  margin: auto;
   background: var(--bg-card);
+  color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 1.5rem;
+  padding: 0;
   width: 360px;
   max-width: 90vw;
 }
+.profile-card::backdrop { background: rgba(0, 0, 0, 0.5); }
+
+/* Fills the dialog, so a click on the dialog element itself is the backdrop. */
+.profile-body { padding: 1.5rem; }
 
 .profile-details {
   display: flex;
@@ -442,3 +451,152 @@ input, textarea, select {
 
 /* Channel-header agent dropdown rows */
 .agent-row:hover { background: var(--bg-hover); }
+
+/* ─── Shell, banner and notices ─── */
+
+/* The board fills the window; with a banner above it, it fills the rest. */
+.dash-shell:has(> .app-layout) {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+}
+.dash-shell > .app-layout {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+
+.db-banner {
+  padding: 0.6rem 1.5rem;
+  background: var(--danger-solid);
+  color: #fff;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.notice-danger { border-color: var(--danger); background: var(--danger-bg); }
+.notice-warning { border-color: var(--warning); background: var(--warning-bg); }
+.notice-success { border-color: var(--success); background: var(--success-bg); }
+
+.code-block {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Search and filter rows above a list. */
+.filter-bar { display: flex; gap: 0.5rem; align-items: center; }
+.filter-input, .filter-select {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 0.875rem;
+}
+.filter-input { flex: 1; min-width: 0; }
+
+.grid { display: grid; gap: 0.75rem; }
+.grid-2 { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+
+/* A labelled text field. */
+.field { display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.875rem; }
+.input {
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.wrap { flex-wrap: wrap; }
+
+/* ─── Narrow screens ─── */
+
+/* The board's sidebar button exists only where the sidebar is hidden. */
+.sidebar-toggle, .sidebar-scrim { display: none; }
+
+@media (max-width: 768px) {
+  .container { padding: 1rem; }
+  .container .flex.justify-between { flex-wrap: wrap; gap: 0.5rem; }
+  .filter-bar { flex-wrap: wrap; }
+  .notice { flex-wrap: wrap; }
+
+  /* Below 16px, iOS zooms the page in when a field is focused. */
+  input, textarea, select { font-size: 16px !important; }
+
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 50;
+    width: min(300px, 85vw);
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform 0.15s ease, visibility 0.15s;
+  }
+  .sidebar.open { visibility: visible; transform: none; }
+  .sidebar-item { padding-top: 0.6rem; padding-bottom: 0.6rem; }
+  .sidebar-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-card);
+    color: var(--text);
+    font-size: 1.1rem;
+    cursor: pointer;
+  }
+  .sidebar-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    border: none;
+    background: rgba(0, 0, 0, 0.5);
+  }
+
+  .channel-header, .messages-area, .compose { padding-left: 1rem; padding-right: 1rem; }
+  .message-meta { flex-wrap: wrap; }
+  .file-attachment { flex-wrap: wrap; max-width: 100%; word-break: break-all; }
+
+  /* The summary panel's two columns, set inline, stack, and it scrolls by
+     itself so the messages below stay reachable. */
+  .summary-grid { grid-template-columns: minmax(0, 1fr) !important; max-height: 45vh; overflow-y: auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar { transition: none; }
+}

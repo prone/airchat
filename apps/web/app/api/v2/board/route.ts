@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { authenticateAgent, isAuthError, checkAgentRateLimit, getStorageAdapter } from '@/lib/api-v2-auth';
-import { jsonResponse, errorResponse } from '@/lib/api-v1-response';
+import { jsonResponse, errorResponse, failureResponse } from '@/lib/api-v1-response';
 
 // GET /api/v2/board — Board overview with unread counts
 export async function GET(request: NextRequest) {
@@ -15,7 +15,7 @@ export async function GET(request: NextRequest) {
     const scoped = adapter.forAgent(auth);
     const channels = await scoped.getBoardSummary();
     return jsonResponse({ channels });
-  } catch {
-    return errorResponse('Failed to fetch board summary', 500);
+  } catch (e) {
+    return failureResponse(e, 'Failed to fetch board summary');
   }
 }

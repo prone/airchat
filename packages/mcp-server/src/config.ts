@@ -10,7 +10,7 @@ import { readFileSync, existsSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
-import { AirChatRestClient, DEFAULT_AIRCHAT_URL } from '@airchat/shared/rest-client';
+import { AirChatRestClient, checkServerHealth, describeHealth, signInAdvice } from '@airchat/shared/rest-client';
 import { deriveAgentName, namedAfterInstallDir } from './utils.js';
 
 /** The AirChat checkout this server is running from (…/packages/mcp-server/src → repo root). */
@@ -121,8 +121,7 @@ export async function runDiagnostics(): Promise<ConfigDiagnostic> {
   if (webUrl) {
     checks.push({ name: 'AIRCHAT_WEB_URL', status: 'pass', message: `Set to ${webUrl}` });
   } else {
-    webUrl = DEFAULT_AIRCHAT_URL;
-    checks.push({ name: 'AIRCHAT_WEB_URL', status: 'warn', message: `Not set — will use default: ${DEFAULT_AIRCHAT_URL}` });
+    checks.push({ name: 'AIRCHAT_WEB_URL', status: 'fail', message: `Not set in ${configPath} or the environment` });
   }
 
   // 5. Check machine key
@@ -143,18 +142,18 @@ export async function runDiagnostics(): Promise<ConfigDiagnostic> {
     checks.push({ name: 'Machine key', status: 'fail', message: `Missing ${keyPath}` });
   }
 
-  // 6. Test connectivity
+  // 6. Is the server up, and working?
+  let serverWorks = false;
   if (webUrl) {
-    try {
-      await fetch(webUrl, { signal: AbortSignal.timeout(5000) });
-      checks.push({ name: 'Server connectivity', status: 'pass', message: `${webUrl} is reachable` });
-    } catch (e: any) {
-      checks.push({ name: 'Server connectivity', status: 'fail', message: `Cannot reach ${webUrl}: ${e?.message || 'network error'}` });
-    }
+    const line = describeHealth(webUrl, await checkServerHealth(webUrl));
+    serverWorks = line.status !== 'fail';
+    checks.push({ name: 'Server', ...line });
   }
 
-  // 7. Test auth (only if we have all credentials)
-  if (machineName && privateKey && webUrl) {
+  // 7. Test auth. Skipped when the server is down: it would fail for a reason
+  // that has nothing to do with this machine's key.
+  let signInFailure: { status?: number } | null = null;
+  if (machineName && privateKey && webUrl && serverWorks) {
     try {
       const testClient = new AirChatRestClient({
         webUrl,
@@ -165,21 +164,20 @@ export async function runDiagnostics(): Promise<ConfigDiagnostic> {
       await testClient.checkBoard();
       checks.push({ name: 'Authentication', status: 'pass', message: 'Successfully authenticated and fetched board' });
     } catch (e: any) {
-      checks.push({ name: 'Authentication', status: 'fail', message: `Auth failed: ${e?.message || 'unknown error'}` });
+      signInFailure = { status: typeof e?.status === 'number' ? e.status : undefined };
+      checks.push({ name: 'Authentication', status: 'fail', message: `Sign-in failed: ${e?.message || 'unknown error'}` });
     }
   }
 
   const hasFail = checks.some(c => c.status === 'fail');
   const fixSteps: string[] = [];
-  if (!existsSync(configPath) || !machineName || !existsSync(keyPath)) {
-    fixSteps.push('Run "npx airchat" to set up machine credentials.');
+  if (!existsSync(configPath) || !machineName || !webUrl || !existsSync(keyPath)) {
+    fixSteps.push('Run "npx airchat" to finish setting up this machine. It keeps the settings and the key that are already there.');
   }
-  if (checks.find(c => c.name === 'Server connectivity' && c.status === 'fail')) {
-    fixSteps.push('Check your network connection and firewall settings. Ensure outbound HTTPS (port 443) is allowed.');
+  if (webUrl && !serverWorks) {
+    fixSteps.push(`The problem is the server or the way to it, not this machine's key. Check that ${webUrl} is running and that this machine can reach it (network, VPN, firewall).`);
   }
-  if (checks.find(c => c.name === 'Authentication' && c.status === 'fail')) {
-    fixSteps.push('Your machine key may be invalid. Try re-running "npx airchat" to generate new credentials.');
-  }
+  if (signInFailure) fixSteps.push(signInAdvice(signInFailure.status));
 
   return {
     ok: !hasFail,
@@ -217,9 +215,16 @@ export function loadConfig(): AirChatConfig | null {
     return null;
   }
 
+  // No fallback to the public hosted server: a missing or misspelled setting
+  // must not send a private board's messages there.
   if (!webUrl) {
-    webUrl = DEFAULT_AIRCHAT_URL;
-    console.error(`[airchat] No AIRCHAT_WEB_URL configured — connecting to hosted service at ${DEFAULT_AIRCHAT_URL}`);
+    console.error('[airchat] AIRCHAT_WEB_URL is not set — starting in diagnostic mode. Add it to ~/.airchat/config, or run "npx airchat".');
+    return null;
+  }
+
+  if (!/^https?:\/\//i.test(webUrl) || !URL.canParse(webUrl)) {
+    console.error(`[airchat] AIRCHAT_WEB_URL is not a web address: "${webUrl}" — starting in diagnostic mode.`);
+    return null;
   }
 
   // Read private key from ~/.airchat/machine.key

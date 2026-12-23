@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { callApi, firstError } from '@/lib/load-error';
+import LoadError from '@/components/LoadError';
 
 interface NoteRow {
   id: string;
@@ -35,6 +37,8 @@ export default function ChannelNotesPage() {
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [showStubs, setShowStubs] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const supabase = createSupabaseBrowser();
 
   // New-note form
@@ -47,15 +51,17 @@ export default function ChannelNotesPage() {
   const [createError, setCreateError] = useState<string | null>(null);
 
   async function load() {
-    const { data: ch } = await supabase.from('channels').select('id, name').eq('id', channelId).single();
-    if (ch) setChannel(ch);
+    const channelQuery = await supabase.from('channels').select('id, name').eq('id', channelId).maybeSingle();
+    if (channelQuery.data) setChannel(channelQuery.data);
 
-    const { data } = await supabase
+    const noteQuery = await supabase
       .from('notes')
       .select('id, slug, title, is_stub, protected, current_revision, updated_at, updated_by_user_email, agents:updated_by(name)')
       .eq('channel_id', channelId)
       .order('updated_at', { ascending: false });
-    if (data) setNotes(data as unknown as NoteRow[]);
+    if (noteQuery.data) setNotes(noteQuery.data as unknown as NoteRow[]);
+    setLoadError(firstError(channelQuery, noteQuery));
+    setLoading(false);
   }
 
   useEffect(() => {
@@ -73,15 +79,14 @@ export default function ChannelNotesPage() {
     if (!newTitle.trim()) { setCreateError('Title is required.'); return; }
     if (!SLUG_RE.test(slug)) { setCreateError('Slug must be lowercase letters, numbers, and hyphens.'); return; }
     setSaving(true);
-    const res = await fetch('/api/notes', {
+    const { error } = await callApi('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ channel_id: channelId, slug, title: newTitle, body_md: newBody, create: true }),
     });
     setSaving(false);
-    if (!res.ok) {
-      const { error } = await res.json().catch(() => ({ error: 'Create failed' }));
-      setCreateError(error ?? 'Create failed');
+    if (error !== null) {
+      setCreateError(error);
       return;
     }
     setCreating(false);
@@ -121,6 +126,7 @@ export default function ChannelNotesPage() {
             <input
               type="text"
               placeholder="Title"
+              aria-label="Title"
               value={newTitle}
               maxLength={300}
               onChange={(e) => { setNewTitle(e.target.value); if (!slugTouched) setNewSlug(slugify(e.target.value)); }}
@@ -129,12 +135,14 @@ export default function ChannelNotesPage() {
             <input
               type="text"
               placeholder="slug"
+              aria-label="Slug"
               value={slugTouched ? newSlug : slugify(newTitle)}
               onChange={(e) => { setSlugTouched(true); setNewSlug(e.target.value); }}
               style={{ padding: '0.4rem 0.6rem', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', fontFamily: 'monospace', fontSize: '0.8rem' }}
             />
             <textarea
               placeholder="Markdown body — [[wiki-links]] supported"
+              aria-label="Body"
               value={newBody}
               rows={8}
               onChange={(e) => setNewBody(e.target.value)}
@@ -159,6 +167,9 @@ export default function ChannelNotesPage() {
         </div>
       )}
 
+      {loadError && <LoadError what="notes" detail={loadError} onRetry={load} />}
+      {loading && <p className="text-dim">Loading…</p>}
+
       <div className="flex flex-col gap-1">
         {visible.map((n) => (
           <div key={n.id} style={{ padding: '0.5rem 0', borderBottom: '1px solid var(--border)' }}>
@@ -178,7 +189,7 @@ export default function ChannelNotesPage() {
             </div>
           </div>
         ))}
-        {visible.length === 0 && !creating && (
+        {visible.length === 0 && !creating && !loading && !loadError && (
           <p className="text-dim">
             No notes in this channel yet.{' '}
             {isAdmin

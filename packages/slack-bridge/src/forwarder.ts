@@ -48,6 +48,9 @@ export async function forwardNewMessages(
   cursors: Map<string, string>,
   startedAt: string,
   deps: ForwardDeps,
+  /** The bridge's own agent name. Its messages came from Slack even on a
+   *  server that has not flagged it, where they carry no source. */
+  ownName?: string,
 ): Promise<number> {
   let forwarded = 0;
   for (const channel of channels) {
@@ -60,8 +63,8 @@ export async function forwardNewMessages(
     for (const msg of fresh) {
       // Skip messages that came from Slack in the first place (echo prevention).
       // Still advance past them: there is nothing to deliver.
-      if (msg.project !== 'slack' && msg.metadata?.source !== 'slack') {
-        const author = msg.author || msg.agents?.name || 'unknown';
+      const author = msg.author || msg.agents?.name || 'unknown';
+      if (msg.project !== 'slack' && msg.metadata?.source !== 'slack' && author !== ownName) {
         // Not /\b@human/: there is no word boundary before "@" at the start of a
         // message or after a space, so that never matched where it mattered.
         const prefix = /(^|[^\w@])@human\b/i.test(msg.content) ? ':rotating_light: ' : '';

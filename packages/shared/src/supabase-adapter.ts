@@ -11,7 +11,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Agent, Channel, ChannelDirectoryEntry, ChannelDirectoryPage, ChannelType, ConnectorToken, FederationScope, Message, Note, NoteBacklink, NoteRevision, SearchResult } from './types.js';
 import { extractWikiLinks, MAX_LINKS_PER_NOTE_WRITE, MODEL_INVENTORY_TYPE, modelInventoryOwner, type WikiLinkTarget } from './notes.js';
 import { DIRECT_MESSAGES_CHANNEL } from './constants.js';
-import { trustedMessageSource } from './message-source.js';
+import { trustedMessageSource, trustedSlackUser } from './message-source.js';
 import type { Task, TaskStatus } from './tasks.js';
 import type {
   AgentContext,
@@ -85,6 +85,52 @@ export function isChannelArchivedError(e: unknown): e is ChannelArchivedError {
   return e instanceof Error && e.name === 'ChannelArchivedError';
 }
 
+/**
+ * Thrown when the database could not answer a question whose "no" means
+ * something: is this key known, does this task exist, is there such a channel.
+ *
+ * Those lookups used to return null for an error as well as for a missing row.
+ * An outage of a few seconds then read as "Invalid API key" (and every client
+ * registered again), "Invalid token" or "Task not found". Only an answer from
+ * the database may be a negative one. Routes answer 503 with Retry-After.
+ */
+export class DatabaseUnavailableError extends Error {
+  constructor(message = 'Database unavailable') {
+    super(message);
+    this.name = 'DatabaseUnavailableError';
+  }
+}
+
+/** True for a DatabaseUnavailableError, including one that crossed a module boundary. */
+export function isDatabaseUnavailableError(e: unknown): e is DatabaseUnavailableError {
+  return e instanceof Error && e.name === 'DatabaseUnavailableError';
+}
+
+/**
+ * Throw unless the database answered. PGRST116 is an answer: it is how
+ * `.single()` reports that no row matched. (`.maybeSingle()` reports that as
+ * null data and no error.)
+ */
+export function requireDatabaseAnswer(
+  error: { code?: string; message?: string } | null | undefined,
+  what: string,
+): void {
+  if (!error || error.code === 'PGRST116') return;
+  throw new DatabaseUnavailableError(`${what}: ${error.message ?? 'unknown error'}`);
+}
+
+/** Thrown when a request names a channel that does not exist. Routes answer 404. */
+export class ChannelNotFoundError extends Error {
+  constructor(channelName: string) {
+    super(`Channel "${channelName}" not found`);
+    this.name = 'ChannelNotFoundError';
+  }
+}
+
+export function isChannelNotFoundError(e: unknown): e is ChannelNotFoundError {
+  return e instanceof Error && e.name === 'ChannelNotFoundError';
+}
+
 // ── SupabaseStorageAdapter ─────────────────────────────────────────────────
 
 /** What a listener is told about a message that was just stored. */
@@ -129,7 +175,8 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       .eq('active', true)
       .single();
 
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Agent key lookup failed');
+    if (!data) return null;
     const { machine_keys: machine, ...agent } = data as Agent & { machine_keys?: { active: boolean } | null };
     if (machine && machine.active === false) return null;
     return agent as Agent;
@@ -143,7 +190,8 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       .eq('active', true)
       .single();
 
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Machine lookup failed');
+    if (!data) return null;
     return data as MachineKey;
   }
 
@@ -200,11 +248,12 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       throw new Error(`Failed to update agent: ${updateErr.message}`);
     }
 
-    const { data: existing } = await this.client
+    const { data: existing, error: existingErr } = await this.client
       .from('agents')
       .select('id, machine_id, active')
       .eq('name', agentName)
       .single();
+    requireDatabaseAnswer(existingErr, 'Agent lookup failed');
 
     if (existing) {
       // Ownership is reported first, so a machine that does not own the name
@@ -257,7 +306,8 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       .eq('name', name)
       .single();
 
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Agent lookup failed');
+    if (!data) return null;
     return data as Agent;
   }
 
@@ -288,7 +338,8 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       .or(`expires_at.is.null,expires_at.gt.${new Date().toISOString()}`)
       .single();
 
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Connector token lookup failed');
+    if (!data) return null;
     return data as ConnectorToken;
   }
 
@@ -307,13 +358,15 @@ export class SupabaseStorageAdapter implements StorageAdapter {
     }
   }
 
-  async releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string }>> {
+  async releaseStaleClaims(cutoffIso: string): Promise<Array<{ id: string; title: string; channel_id: string; status: TaskStatus }>> {
     const { data, error } = await this.client
       .from('tasks')
       .update({ status: 'open', claimed_by: null, claimed_at: null })
       .eq('status', 'claimed')
       .lt('claimed_at', cutoffIso)
-      .select('id, title, channel_id');
+      // The status as stored: the tasks_attempts trigger (migration 00048)
+      // closes a task instead of reopening it after its third claim.
+      .select('id, title, channel_id, status');
     if (error) throw new Error(`Failed to release stale claims: ${error.message}`);
     return data ?? [];
   }
@@ -573,11 +626,13 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
 
   private async directMessagesChannelId(): Promise<string | null> {
     if (this.dmChannelId === undefined) {
-      const { data } = await this.client
+      const { data, error } = await this.client
         .from('channels')
         .select('id')
         .eq('name', DIRECT_MESSAGES_CHANNEL)
         .maybeSingle();
+      // Not knowing which channel is private must not read as "none is".
+      requireDatabaseAnswer(error, 'Channel lookup failed');
       this.dmChannelId = (data?.id as string | undefined) ?? null;
     }
     return this.dmChannelId;
@@ -617,7 +672,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     });
     if (foreign.length === 0) return rows;
 
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('mentions')
       .select('message_id')
       .eq('mentioned_agent_id', this.ctx.agentId)
@@ -625,6 +680,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         'message_id',
         foreign.map((row) => identify(row).id)
       );
+    // Dropping the rows instead would hide the caller's own mail without a word.
+    requireDatabaseAnswer(error, 'Direct message lookup failed');
     const addressedToMe = new Set(
       ((data as { message_id: string }[] | null) ?? []).map((m) => m.message_id)
     );
@@ -665,7 +722,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .select('*')
       .eq('id', id)
       .single();
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Task lookup failed');
+    if (!data) return null;
     return data as Task;
   }
 
@@ -705,7 +763,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     }
 
     const { data, error } = await query;
-    if (error) throw new Error(`Failed to list tasks: ${error.message}`);
+    requireDatabaseAnswer(error, 'Failed to list tasks');
     return (data ?? []) as Task[];
   }
 
@@ -723,7 +781,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .eq('status', 'open')
       .select('*')
       .single();
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Failed to claim task');
+    if (!data) return null;
     return data as Task;
   }
 
@@ -741,7 +800,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .eq('claimed_by', this.ctx.agentId)
       .select('*')
       .single();
-    if (error || !data) throw new Error('Failed to complete task (not claimed by you, or state changed)');
+    requireDatabaseAnswer(error, 'Failed to complete task');
+    if (!data) throw new Error('Failed to complete task (not claimed by you, or state changed)');
     return data as Task;
   }
 
@@ -764,7 +824,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .in('status', ['open', 'claimed'])
       .select('*')
       .single();
-    if (error || !data) throw new Error('Failed to cancel task (not yours, or state changed)');
+    requireDatabaseAnswer(error, 'Failed to cancel task');
+    if (!data) throw new Error('Failed to cancel task (not yours, or state changed)');
     return data as Task;
   }
 
@@ -780,7 +841,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .select('*')
       .eq('id', id)
       .single();
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Channel lookup failed');
+    if (!data) return null;
     this.resolvedChannelNames.set(data.id, data.name);
     return data as Channel;
   }
@@ -791,7 +853,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .select('metadata')
       .eq('id', this.ctx.agentId)
       .single();
-    if (error || !data) return null;
+    requireDatabaseAnswer(error, 'Agent card lookup failed');
+    if (!data) return null;
     const card = (data.metadata as Record<string, unknown> | null)?.card;
     return card && typeof card === 'object' ? (card as Record<string, unknown>) : null;
   }
@@ -923,7 +986,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         .eq('name', name)
         .single();
 
-      if (error || !data) return null;
+      requireDatabaseAnswer(error, 'Channel lookup failed');
+      if (!data) return null;
       channel = data as Channel;
       rememberChannel(channel);
     }
@@ -972,7 +1036,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     if (error && labelled && error.code === '42703') {
       ({ data, error } = await page(MESSAGE_COLUMNS));
     }
-    if (error) throw new Error(`Failed to read messages: ${error.message}`);
+    requireDatabaseAnswer(error, 'Failed to read messages');
 
     const rows = data as unknown as Message[];
     if (!forward) return rows.reverse();
@@ -992,7 +1056,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         .eq('quarantined', false)
         .eq('created_at', lastAt)
         .limit(200);
-      if (tiedError) throw new Error(`Failed to read messages: ${tiedError.message}`);
+      requireDatabaseAnswer(tiedError, 'Failed to read messages');
       const have = new Set(rows.map((r) => r.id));
       for (const extra of (tied ?? []) as unknown as Message[]) {
         if (!have.has(extra.id)) rows.push(extra);
@@ -1054,8 +1118,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         .limit(cap),
       mentionQuery,
     ]);
-    if (authored.error) throw new Error(`Failed to read messages: ${authored.error.message}`);
-    if (mentioned.error) throw new Error(`Failed to read messages: ${mentioned.error.message}`);
+    requireDatabaseAnswer(authored.error, 'Failed to read messages');
+    requireDatabaseAnswer(mentioned.error, 'Failed to read messages');
 
     const addressedIds = ((mentioned.data as { message_id: string }[] | null) ?? []).map(
       (m) => m.message_id
@@ -1063,7 +1127,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     let addressedRows: Message[] = [];
     if (addressedIds.length > 0) {
       const addressed = await page().in('id', addressedIds);
-      if (addressed.error) throw new Error(`Failed to read messages: ${addressed.error.message}`);
+      requireDatabaseAnswer(addressed.error, 'Failed to read messages');
       addressedRows = addressed.data as unknown as Message[];
     }
 
@@ -1249,12 +1313,16 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     // Resolve channel name to ID if provided
     let channelFilter: string | undefined;
     if (channel) {
-      const { data: ch } = await this.client
+      const { data: ch, error: channelError } = await this.client
         .from('channels')
         .select('id')
         .eq('name', channel)
         .single();
-      if (ch) channelFilter = ch.id;
+      requireDatabaseAnswer(channelError, 'Channel lookup failed');
+      // Never search without the filter instead: the caller would take hits
+      // from every channel for hits in the one it named.
+      if (!ch) throw new ChannelNotFoundError(channel);
+      channelFilter = ch.id;
     }
 
     // The viewer is passed so the function applies the #direct-messages rule
@@ -1277,7 +1345,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       }));
     }
 
-    if (error) throw new Error(`Search failed: ${error.message}`);
+    requireDatabaseAnswer(error, 'Search failed');
 
     // Deliberately filtered again here even when the function applied the DM
     // rule: it costs one small query only when DM rows are present, and keeps
@@ -1329,6 +1397,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       author_name: row.mentioning_agent?.name ?? 'unknown',
       author_project: row.messages?.metadata?.project ?? null,
       author_source: trustedMessageSource(row.messages?.metadata, row.channels.name),
+      author_slack_user: trustedSlackUser(row.messages?.metadata, row.channels.name),
       content: row.messages?.content ?? '',
       created_at: row.created_at,
       is_read: row.read,
@@ -1396,6 +1465,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         author_name: row.author_name ?? 'unknown',
         author_project: ((row.metadata?.project as string | null | undefined) ?? null),
         author_source: trustedMessageSource(row.metadata, row.channel_name),
+        author_slack_user: trustedSlackUser(row.metadata, row.channel_name),
         content: row.content ?? '',
         created_at: row.created_at,
         is_read: row.read,
@@ -1907,12 +1977,13 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     if (!note) return null;
 
     if (revision !== undefined && revision !== note.current_revision) {
-      const { data: rev } = await this.client
+      const { data: rev, error: revError } = await this.client
         .from('note_revisions')
         .select('*')
         .eq('note_id', note.id)
         .eq('revision', revision)
         .single();
+      requireDatabaseAnswer(revError, 'Note revision lookup failed');
       if (!rev) throw new Error(`NOT_FOUND: revision ${revision} does not exist`);
       return { note, revision_body: rev as NoteRevision };
     }
@@ -2003,7 +2074,8 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
         .select('*')
         .single();
 
-      if (error || !updated) {
+      requireDatabaseAnswer(error, 'Failed to update note');
+      if (!updated) {
         throw new Error(
           'CONFLICT: note was modified concurrently. Re-read and retry.'
         );
@@ -2317,18 +2389,20 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       await this.ensureChannelMembership(id);
       return id;
     }
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('channels')
       .select('id')
       .eq('name', channelName)
       .single();
+    requireDatabaseAnswer(error, 'Channel lookup failed');
     return data?.id ?? undefined;
   }
 
   private async findNoteInScope(scope: string | null, slug: string): Promise<Note | null> {
     let query = this.client.from('notes').select('*').eq('slug', slug);
     query = scope === null ? query.is('channel_id', null) : query.eq('channel_id', scope);
-    const { data } = await query.single();
+    const { data, error } = await query.single();
+    requireDatabaseAnswer(error, 'Note lookup failed');
     return (data as Note) ?? null;
   }
 
@@ -2419,11 +2493,12 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     channelName: string
   ): Promise<{ id: string; federation_scope: string }> {
     // Try to find existing channel
-    const { data: existing } = await this.client
+    const { data: existing, error: lookupError } = await this.client
       .from('channels')
       .select('id, federation_scope, archived')
       .eq('name', channelName)
       .single();
+    requireDatabaseAnswer(lookupError, 'Channel lookup failed');
 
     if (existing) {
       // Every write to a channel resolves it here, so this is the one place

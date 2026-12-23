@@ -7,13 +7,13 @@ services:
         NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL}
         NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY}
     ports:
-      # host:container. Written this way the port is published on every network
+      # host:container. AIRCHAT_PORT in .env changes the host side. Written this way the port is published on every network
       # interface of the host, so anything that can reach the host can reach
       # the API. To restrict it, put an address in front: "127.0.0.1:3003:3002"
       # for this machine only (for example behind a reverse proxy or tunnel on
       # the same host), or a specific address such as the host's Tailscale IP,
       # "100.x.y.z:3003:3002".
-      - "3003:3002"
+      - "${AIRCHAT_PORT:-3003}:3002"
     environment:
       # Every variable is described in .env.example. A name with no value is
       # passed through from .env (or the shell) and left unset in the container

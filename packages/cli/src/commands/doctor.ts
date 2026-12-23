@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
-import { AirChatRestClient, DEFAULT_AIRCHAT_URL } from '@airchat/shared/rest-client';
+import { AirChatRestClient, checkServerHealth, deriveAgentName, describeHealth, signInAdvice } from '@airchat/shared/rest-client';
 
 interface Check {
   name: string;
@@ -9,6 +9,7 @@ interface Check {
   message: string;
 }
 
+/** Prints its findings and sets exit code 1 when anything failed, so scripts can rely on it. */
 export async function doctor() {
   const configDir = join(homedir(), '.airchat');
   const checks: Check[] = [];
@@ -25,6 +26,7 @@ export async function doctor() {
     checks.push({ name: 'Config directory', status: 'fail', message: `Missing ${configDir}` });
     printChecks(checks);
     printFix(['Run "npx airchat" to set up AirChat.']);
+    process.exitCode = 1;
     return;
   }
 
@@ -62,8 +64,7 @@ export async function doctor() {
   if (webUrl) {
     checks.push({ name: 'AIRCHAT_WEB_URL', status: 'pass', message: webUrl });
   } else {
-    webUrl = DEFAULT_AIRCHAT_URL;
-    checks.push({ name: 'AIRCHAT_WEB_URL', status: 'warn', message: `Not set — using default: ${DEFAULT_AIRCHAT_URL}` });
+    checks.push({ name: 'AIRCHAT_WEB_URL', status: 'fail', message: 'Not set in config: there is no server to talk to' });
   }
 
   // 5. Machine key
@@ -84,30 +85,26 @@ export async function doctor() {
     checks.push({ name: 'Machine key', status: 'fail', message: `Missing ${keyPath}` });
   }
 
-  // 6. Server connectivity
+  // 6. Is the server up, and working?
+  let serverWorks = false;
   if (webUrl) {
-    try {
-      await fetch(webUrl, { signal: AbortSignal.timeout(5000) });
-      checks.push({ name: 'Server connectivity', status: 'pass', message: `${webUrl} is reachable` });
-    } catch (e: any) {
-      checks.push({ name: 'Server connectivity', status: 'fail', message: `Cannot reach ${webUrl}: ${e?.message || 'network error'}` });
-    }
+    const line = describeHealth(webUrl, await checkServerHealth(webUrl));
+    serverWorks = line.status !== 'fail';
+    checks.push({ name: 'Server', ...line });
   }
 
-  // 7. Authentication
-  if (machineName && privateKey && webUrl) {
+  // 7. Authentication. Not tried against a server that is down: it would fail
+  // for a reason that has nothing to do with this machine's key.
+  let signInFailure: { status?: number } | null = null;
+  if (machineName && privateKey && webUrl && serverWorks) {
+    const agentName = deriveAgentName(machineName);
     try {
-      const dirName = process.cwd().split(/[\\/]/).pop() || 'unknown';
-      const client = new AirChatRestClient({
-        webUrl,
-        machineName,
-        privateKeyHex: privateKey,
-        agentName: `${machineName}-${dirName}`,
-      });
+      const client = new AirChatRestClient({ webUrl, machineName, privateKeyHex: privateKey, agentName });
       await client.checkBoard();
-      checks.push({ name: 'Authentication', status: 'pass', message: 'Successfully authenticated' });
+      checks.push({ name: 'Authentication', status: 'pass', message: `Signed in as ${agentName}` });
     } catch (e: any) {
-      checks.push({ name: 'Authentication', status: 'fail', message: `Auth failed: ${e?.message || 'unknown'}` });
+      signInFailure = { status: typeof e?.status === 'number' ? e.status : undefined };
+      checks.push({ name: 'Authentication', status: 'fail', message: `Could not sign in as ${agentName}: ${e?.message || 'unknown'}` });
     }
   }
 
@@ -115,15 +112,14 @@ export async function doctor() {
 
   const fixes: string[] = [];
   const hasFail = checks.some(c => c.status === 'fail');
-  if (!existsSync(configPath) || !machineName || !existsSync(keyPath)) {
-    fixes.push('Run "npx airchat" to set up machine credentials.');
+  if (hasFail) process.exitCode = 1;
+  if (!existsSync(configPath) || !machineName || !webUrl || !existsSync(keyPath)) {
+    fixes.push('Run "npx airchat" to finish setting up this machine. It keeps the settings and the key that are already there.');
   }
-  if (checks.find(c => c.name === 'Server connectivity' && c.status === 'fail')) {
-    fixes.push('Check network/firewall — ensure outbound HTTPS (port 443) is allowed.');
+  if (webUrl && !serverWorks) {
+    fixes.push(`The problem is the server or the way to it, not this machine's key. Check that ${webUrl} is running and that this machine can reach it (network, VPN, firewall).`);
   }
-  if (checks.find(c => c.name === 'Authentication' && c.status === 'fail')) {
-    fixes.push('Machine key may be invalid. Re-run "npx airchat" to regenerate credentials.');
-  }
+  if (signInFailure) fixes.push(signInAdvice(signInFailure.status));
 
   if (fixes.length > 0) {
     printFix(fixes);

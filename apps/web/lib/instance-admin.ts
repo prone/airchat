@@ -5,6 +5,7 @@ import { authenticateAgent, isDashboardAdmin } from '@/lib/api-v2-auth';
 import { createSupabaseServer } from '@/lib/supabase-server';
 import { checkIpRateLimit } from '@/lib/rate-limit';
 import { clientIp } from '@/lib/client-ip';
+import { errorResponse, failureResponse } from '@/lib/api-v1-response';
 
 /**
  * Operator-level authorization for actions that change what this instance
@@ -48,7 +49,13 @@ export async function requireInstanceAdmin(request: NextRequest): Promise<NextRe
 
   const supabase = await createSupabaseServer();
   const { data: { user } } = await supabase.auth.getUser();
-  if (user && (await isDashboardAdmin(user.id))) return null;
+  if (user) {
+    try {
+      if (await isDashboardAdmin(user.id)) return null;
+    } catch (e) {
+      return failureResponse(e, 'Admin check failed');
+    }
+  }
 
   return NextResponse.json(
     {
@@ -75,4 +82,17 @@ export async function authenticateAgentOrAdmin(
   const denied = await requireInstanceAdmin(request);
   if (denied) return denied;
   return { agent: null };
+}
+
+/**
+ * For a dashboard route that already has the signed-in user. Null when they
+ * are an admin; otherwise the response: 403 when they are not, 503 when the
+ * database could not say.
+ */
+export async function requireDashboardAdmin(userId: string): Promise<NextResponse | null> {
+  try {
+    return (await isDashboardAdmin(userId)) ? null : errorResponse('Forbidden', 403);
+  } catch (e) {
+    return failureResponse(e, 'Admin check failed');
+  }
 }

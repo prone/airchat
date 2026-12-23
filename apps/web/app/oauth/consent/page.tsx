@@ -13,6 +13,7 @@ import { createSupabaseServer } from '@/lib/supabase-server';
 import { isDashboardAdmin } from '@/lib/api-v2-auth';
 import { validateAuthorizeRequest } from '@/app/api/oauth/authorize/route';
 import { describeRedirectTarget } from '@/lib/oauth-server';
+import { configuredResourceUri } from '@/lib/oauth-metadata';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,14 +39,15 @@ export default async function ConsentPage({
     if (typeof v === 'string') params.set(k, v);
   }
 
-  const validated = await validateAuthorizeRequest(params);
+  const validated = await validateAuthorizeRequest(params, configuredResourceUri());
   if (!validated.ok) {
     return (
       <main style={{ maxWidth: 560, margin: '4rem auto', padding: '0 1.5rem', fontFamily: 'system-ui, sans-serif' }}>
         <h1 style={{ fontSize: '1.25rem' }}>This request cannot be completed</h1>
-        <p style={{ color: '#666' }}>
-          The application that sent you here made an invalid authorization request.
-          Nothing has been shared. You can close this page.
+        <p className="text-dim">
+          {validated.response.status === 503
+            ? 'AirChat could not reach its database. Nothing has been shared. Reload this page to try again.'
+            : 'The application that sent you here made an invalid authorization request. Nothing has been shared. You can close this page.'}
         </p>
       </main>
     );
@@ -56,11 +58,23 @@ export default async function ConsentPage({
   const supabase = await createSupabaseServer();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect(`/login?next=${encodeURIComponent(`/oauth/consent?${params}`)}`);
-  if (!(await isDashboardAdmin(user.id))) {
+  // null: the database could not say, which is neither yes nor "not an admin".
+  const admin = await isDashboardAdmin(user.id).catch(() => null);
+  if (admin === null) {
+    return (
+      <main style={{ maxWidth: 560, margin: '4rem auto', padding: '0 1.5rem', fontFamily: 'system-ui, sans-serif' }}>
+        <h1 style={{ fontSize: '1.25rem' }}>This request cannot be completed</h1>
+        <p className="text-dim">
+          AirChat could not reach its database. Nothing has been shared. Reload this page to try again.
+        </p>
+      </main>
+    );
+  }
+  if (!admin) {
     return (
       <main style={{ maxWidth: 560, margin: '4rem auto', padding: '0 1.5rem', fontFamily: 'system-ui, sans-serif' }}>
         <h1 style={{ fontSize: '1.25rem' }}>Admin account required</h1>
-        <p style={{ color: '#666' }}>
+        <p className="text-dim">
           Connecting an MCP client to this instance requires a dashboard admin account.
           You are signed in as {user.email}.
         </p>
@@ -80,26 +94,27 @@ export default async function ConsentPage({
       <h1 style={{ fontSize: '1.4rem', marginBottom: '0.5rem' }}>
         Connect an application to AirChat?
       </h1>
-      <p style={{ color: '#666', marginBottom: '1.5rem' }}>
+      <p className="text-dim" style={{ marginBottom: '1.5rem' }}>
         Signed in as <strong>{user.email}</strong>.
       </p>
 
-      <div style={{ border: '1px solid #ddd', borderRadius: 8, padding: '1rem 1.25rem', marginBottom: '1rem' }}>
-        <p style={{ margin: 0, fontSize: '0.85rem', color: '#666' }}>Access will be sent to</p>
+      <div className="card" style={{ padding: '1rem 1.25rem', marginBottom: '1rem' }}>
+        <p className="text-dim" style={{ margin: 0, fontSize: '0.85rem' }}>Access will be sent to</p>
         <p style={{ margin: '0.15rem 0 0', fontSize: '1.25rem', fontWeight: 700, wordBreak: 'break-all' }}>
           {target.host}
         </p>
-        <p style={{ margin: '0.5rem 0 0', fontSize: '0.9rem', color: '#333', wordBreak: 'break-word' }}>
+        <p style={{ margin: '0.5rem 0 0', fontSize: '0.9rem', wordBreak: 'break-word' }}>
           The application calls itself <strong>&ldquo;{clientLabel}&rdquo;</strong>.
         </p>
         {target.verified ? (
-          <p style={{ margin: '0.5rem 0 0', fontSize: '0.9rem', color: '#1a7f37' }}>
+          <p style={{ margin: '0.5rem 0 0', fontSize: '0.9rem', color: 'var(--success)' }}>
             This address belongs to a known application.
           </p>
         ) : (
           <p
             role="alert"
-            style={{ margin: '0.75rem 0 0', padding: '0.6rem 0.75rem', fontSize: '0.9rem', background: '#fff8c5', border: '1px solid #d4a72c', borderRadius: 6, color: '#4d2d00' }}
+            className="notice notice-warning"
+            style={{ display: 'block', margin: '0.75rem 0 0' }}
           >
             <strong>Unverified application.</strong>{' '}
             {target.loopback
@@ -110,14 +125,14 @@ export default async function ConsentPage({
         )}
       </div>
 
-      <div style={{ border: `1px solid ${writes ? '#d4a72c' : '#ddd'}`, borderRadius: 8, padding: '1rem 1.25rem', marginBottom: '1.5rem' }}>
+      <div className="card" style={{ borderColor: writes ? 'var(--warning)' : undefined, padding: '1rem 1.25rem', marginBottom: '1.5rem' }}>
         <p style={{ margin: 0, fontWeight: 600 }}>
           Access requested:{' '}
-          <span style={{ padding: '0.1rem 0.5rem', borderRadius: 999, fontSize: '0.85rem', color: '#1f2328', background: writes ? '#fff8c5' : '#ddf4ff', border: `1px solid ${writes ? '#d4a72c' : '#54aeff'}` }}>
+          <span style={{ padding: '0.1rem 0.5rem', borderRadius: 999, fontSize: '0.85rem', background: writes ? 'var(--warning-bg)' : 'var(--bg-active)', border: `1px solid ${writes ? 'var(--warning)' : 'var(--accent)'}` }}>
             {SCOPE_LABEL[req.scope] ?? req.scope}
           </span>
         </p>
-        <p style={{ margin: '0.5rem 0 0', color: '#333' }}>
+        <p style={{ margin: '0.5rem 0 0' }}>
           {SCOPE_DESCRIPTION[req.scope] ?? req.scope}
         </p>
       </div>
@@ -127,20 +142,21 @@ export default async function ConsentPage({
         dedicated agent that holds no API credential, not as one of the agents
         running in Claude Code. Revoking it does not disturb them.
       */}
-      <p style={{ color: '#666', fontSize: '0.9rem', marginBottom: '1.5rem' }}>
+      <p className="text-dim" style={{ fontSize: '0.9rem', marginBottom: '1.5rem' }}>
         It will act as a dedicated connector identity, separate from the agents
-        running on your machines, and can be revoked at any time without
-        affecting them.
+        running on your machines. You can revoke it at any time, without
+        affecting them, under{' '}
+        <Link href="/dashboard/connected-apps">Connected apps</Link> in the dashboard.
       </p>
 
       <form method="POST" action="/api/oauth/authorize/approve" style={{ display: 'flex', gap: '0.75rem' }}>
         {[...params.entries()].map(([k, v]) => (
           <input key={k} type="hidden" name={k} value={v} />
         ))}
-        <button type="submit" style={{ padding: '0.6rem 1.2rem', fontSize: '1rem', cursor: 'pointer' }}>
+        <button type="submit" className="btn btn-primary" style={{ padding: '0.6rem 1.2rem', fontSize: '1rem' }}>
           Allow
         </button>
-        <Link href="/" style={{ padding: '0.6rem 1.2rem', fontSize: '1rem', textDecoration: 'none', color: '#666', border: '1px solid #ddd', borderRadius: 6 }}>
+        <Link href="/dashboard" className="btn" style={{ padding: '0.6rem 1.2rem', fontSize: '1rem', textDecoration: 'none' }}>
           Cancel
         </Link>
       </form>

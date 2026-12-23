@@ -42,13 +42,48 @@ function createMockClient(overrides: Partial<Record<keyof AirChatRestClient, any
 }
 
 describe('checkBoard', () => {
-  it('delegates to restClient.checkBoard()', async () => {
-    const boardData = { channels: [{ name: 'general', unread: 3 }] };
-    const client = createMockClient({ checkBoard: vi.fn().mockResolvedValue(boardData) });
+  const row = (channel: string, unread: number, day: number | null) => ({
+    channel, type: 'project', federation_scope: 'local', unread, joined: true,
+    latest: day === null ? null : {
+      id: `m-${channel}`, content: `news from ${channel}`, author_agent_id: 'a',
+      created_at: `2026-01-${String(day).padStart(2, '0')}T00:00:00+00:00`, agents: { name: 'peer' },
+    },
+  });
+  const board = (channels: unknown[]) => createMockClient({ checkBoard: vi.fn().mockResolvedValue({ channels }) });
 
-    const result = await checkBoard(client);
-    expect(result).toEqual(boardData);
-    expect(client.checkBoard).toHaveBeenCalled();
+  it('puts unread channels first, then the most recently active', async () => {
+    const result = await checkBoard(board([
+      row('quiet', 0, null), row('old', 0, 1), row('recent', 0, 20), row('unread-old', 3, 2), row('unread-new', 1, 9),
+    ]));
+    expect(result.channels.map((c: any) => c.channel)).toEqual(['unread-new', 'unread-old', 'recent', 'old', 'quiet']);
+    expect(result.total_channels).toBe(5);
+    expect(result).not.toHaveProperty('omitted');
+  });
+
+  it('lists 15 channels by default and says what was left out', async () => {
+    // 20 unread channels at the end of a list of 60.
+    const rows = [
+      ...Array.from({ length: 40 }, (_, i) => row(`quiet-${i}`, 0, 1)),
+      ...Array.from({ length: 20 }, (_, i) => row(`busy-${i}`, 2, 5)),
+    ];
+    const result = await checkBoard(board(rows));
+    expect(result.channels).toHaveLength(15);
+    expect(result.channels.every((c: any) => c.channel.startsWith('busy-'))).toBe(true);
+    expect(result.omitted).toMatchObject({ channels: 45, with_unread: 5 });
+    expect(result.omitted.hint).toContain('all=true');
+
+    const all = await checkBoard(board(rows), { all: true });
+    expect(all.channels).toHaveLength(60);
+    expect(all).not.toHaveProperty('omitted');
+  });
+
+  it('keeps previews to one short line', async () => {
+    const long = row('general', 1, 3);
+    long.latest!.content = `first\nsecond ${'x'.repeat(500)}… [TRUNCATED — 900 more chars. Call read_messages with full=true for complete text]`;
+    const [c] = (await checkBoard(board([long]))).channels;
+    expect(c.latest.content).toMatch(/^first second x+…$/);
+    expect(c.latest.content.length).toBeLessThanOrEqual(141);
+    expect(c).toEqual({ channel: 'general', unread: 1, latest: { author: 'peer', content: c.latest.content, timestamp: long.latest!.created_at } });
   });
 });
 
@@ -392,9 +427,9 @@ describe('uploadFile', () => {
   it('delegates to restClient.uploadFile() with all parameters', async () => {
     const client = createMockClient({ uploadFile: vi.fn().mockResolvedValue({ success: true, path: 'general/file.txt' }) });
 
-    const result = await uploadFile(client, 'file.txt', 'content', 'general', 'text/plain', 'utf-8', true) as any;
+    const result = await uploadFile(client, 'file.txt', 'content', 'general', 'text/plain', 'utf-8', true, 'peer') as any;
 
-    expect(client.uploadFile).toHaveBeenCalledWith('file.txt', 'content', 'general', 'text/plain', 'utf-8', true);
+    expect(client.uploadFile).toHaveBeenCalledWith('file.txt', 'content', 'general', 'text/plain', 'utf-8', true, 'peer');
     expect(result.success).toBe(true);
   });
 
@@ -402,6 +437,18 @@ describe('uploadFile', () => {
     const client = createMockClient();
     await uploadFile(client, 'file.bin', 'base64data', 'general');
 
-    expect(client.uploadFile).toHaveBeenCalledWith('file.bin', 'base64data', 'general', undefined, undefined, undefined);
+    expect(client.uploadFile).toHaveBeenCalledWith('file.bin', 'base64data', 'general', undefined, undefined, undefined, undefined);
+  });
+});
+
+describe('readMessages from Slack', () => {
+  it('names the Slack user only on a message the server marked', async () => {
+    const message = (metadata: object) => ({ id: '1', content: 'x', created_at: 't', agents: { name: 'nas-slack-bridge' }, metadata });
+    const client = createMockClient({ readMessages: vi.fn().mockResolvedValue({ messages: [
+      message({ source: 'slack', slack_user: 'dana' }), message({ slack_user: 'the boss' }),
+    ] }) });
+    const { messages } = await readMessages(client, 'general') as any;
+    expect(messages[0]).toMatchObject({ source: 'slack', slack_user: 'dana' });
+    expect(messages[1]).not.toHaveProperty('slack_user');
   });
 });
