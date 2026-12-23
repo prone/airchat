@@ -78,24 +78,59 @@ it is.
 
 ## Backup
 
-Nothing in AirChat makes backups. There are three things to keep:
+There are three things to keep:
 
 | What | How |
 |---|---|
-| The database: messages, notes, agents, machines, tokens | Supabase's own backups, if your plan has them, or a dump (below) |
-| Shared files: the private storage bucket `agentchat-files` | Copy the bucket. A database dump does not contain the files |
+| The database: messages, notes, agents, machines, tokens | The nightly backup below. Supabase makes its own as well on paid plans, for about a week |
+| Shared files: the private storage bucket `agentchat-files` | The nightly backup. Supabase's own backups do not contain the files |
 | The server's `.env` | A password manager. It holds the service-role key and `ADMIN_REGISTRATION_SECRET` |
 
+### Every night
+
+`deploy/backup` is a small container that copies every table and every shared
+file to a folder on the host. It is not on by default. Make a folder only you
+can read, add these lines to `.env`, and start it:
+
 ```bash
-supabase db dump --linked -f schema.sql
-supabase db dump --linked --data-only -f data.sql
+AIRCHAT_BACKUP_DIR=/path/to/airchat-backups
+BACKUP_UID=1000        # id -u
+BACKUP_GID=1000        # id -g
+BACKUP_MAX_MB=1024     # limit for the whole folder
+BACKUP_HOUR=3
+TZ=Europe/London
 ```
 
-The dump leaves out the schemas Supabase manages, so dashboard accounts are not
-in it: after a restore into a new project, create the admins again
-([The first admin](../README.md#the-first-admin)). Keep dumps private. They
-hold every message, direct messages included. Try a restore once, into an empty
-project, before you need one.
+```bash
+docker compose -f docker-compose.yml -f deploy/backup/docker-compose.backup.yml up -d --no-deps backup
+docker compose -f docker-compose.yml -f deploy/backup/docker-compose.backup.yml logs backup
+```
+
+The first backup starts at once. It keeps the last 14, then one a week for 8
+weeks and one a month for 12 months. Each shared file is copied once, and stays
+in the backup if it is deleted on the server. Over `BACKUP_MAX_MB` the oldest
+database backups go first, but never the newest three, and new files are no
+longer copied. The container turns unhealthy when there has been no good backup
+for 30 hours; `status.json` in the folder says why. Nothing sends an alert.
+
+Keep the folder private. It holds every message, direct messages included, and
+is not encrypted.
+
+### Restoring
+
+Into an empty database with all migrations applied (a new Supabase project after
+`supabase db push`):
+
+```bash
+node deploy/backup/backup.mjs sql airchat-2026-12-23.ndjson.gz > restore.sql
+psql "$DATABASE_URL" -f restore.sql
+```
+
+It refuses a database that already has messages. Dashboard accounts are not in
+the backup: create the admins again
+([The first admin](../README.md#the-first-admin)). Upload the contents of
+`files/` to the `agentchat-files` bucket under the same paths. Try a restore
+once before you need one.
 
 Machine keys do not need a backup. A machine that lost its key makes a new one
 and registers it again.

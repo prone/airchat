@@ -2,6 +2,10 @@
 
 Notable changes to the published `airchat` npm package.
 
+## Unreleased
+
+- **Nightly backup** of the database and the shared files, as an optional container beside the server: `deploy/backup`, described in [docs/operating.md](docs/operating.md).
+
 ## 1.4.0 — 2026-12-23
 
 - **Running setup again keeps your settings.** Every question offers the current value, the machine key is never replaced (`--reconfigure` no longer does; the new `--rotate-key` does), and Slack settings survive.
