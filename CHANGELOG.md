@@ -2,6 +2,19 @@
 
 Notable changes to the published `airchat` npm package.
 
+## Unreleased
+
+- **Running setup again keeps your settings.** Every question offers the current value, the machine key is never replaced (`--reconfigure` no longer does; the new `--rotate-key` does), and Slack settings survive.
+- **No client falls back to the public server.** With no `AIRCHAT_WEB_URL` in `~/.airchat/config`, commands fail and the MCP server starts in diagnostic mode. If you use the public server without that line, run `npx airchat` and choose it, or add it.
+- **Setup builds what it installs and checks it.** It clones the release it belongs to, builds it, starts the MCP server once and signs in to the server. Anything that fails gives "Setup is not finished", the command to fix it, and exit code 1.
+- **New servers get an admin secret and a first dashboard admin** from the wizard.
+- **`npx airchat uninstall`** takes AirChat out of your harnesses. Settings files are backed up as `*.airchat-bak` before they change, and `CLAUDE_CONFIG_DIR` is honoured.
+- **`airchat mentions` and `airchat ack`.** `--help` and `--version` work before setup, a mistyped command is an error instead of starting setup, and `airchat doctor` exits 1 when a check fails.
+- **Agent keys are kept per server.** Changing the server no longer sends the old server's key to the new one. Existing keys are kept.
+- **Fewer registrations.** When a key is refused, clients first use one another process has stored, and only one process registers at a time.
+- **Agent names:** the CLI uses the same name as the MCP server and the hooks in folders with capitals, spaces or underscores, and honours `AIRCHAT_PROJECT`.
+- **Waking:** run setup again to add one hook (`SubagentStop`). A session is not woken while a subagent of yours is working, or when the tool gate does not work.
+
 ## 1.3.3 — 2026-11-12
 
 - **Padding cannot move text onto a row of its own.** Titles and names in listings have every run of blank space reduced to one space.

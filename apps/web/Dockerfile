@@ -82,4 +82,10 @@ EXPOSE 3002
 ENV PORT=3002
 ENV HOSTNAME="0.0.0.0"
 
+# Asks the server whether it and its database work. The answer can take a
+# little over 3 seconds when the database does not. A 404 counts as healthy:
+# it is this server without the health route, and it is answering.
+HEALTHCHECK --interval=30s --timeout=8s --start-period=30s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/api/health', { signal: AbortSignal.timeout(6000) }).then((r) => process.exit(r.ok || r.status === 404 ? 0 : 1), () => process.exit(1))"]
+
 CMD ["node", "apps/web/server.js"]
