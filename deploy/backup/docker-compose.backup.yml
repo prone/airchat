@@ -1,0 +1,41 @@
+# Backs up the database and the shared files every night, beside the web app.
+# See docs/operating.md, "Backup".
+#
+#   docker compose -f docker-compose.yml -f deploy/backup/docker-compose.backup.yml up -d --no-deps backup
+#
+# Needs, in the .env file next to docker-compose.yml:
+#   AIRCHAT_BACKUP_DIR   folder on this host for the backups. Create it first
+#   BACKUP_UID           numeric uid that owns that folder (`id -u`)
+#   BACKUP_GID           numeric gid of that user (`id -g`)
+# Optional: BACKUP_HOUR (3), BACKUP_MAX_MB (1024), TZ (UTC).
+
+services:
+  backup:
+    image: node:22-slim
+    restart: unless-stopped
+    init: true
+    command: node /app/backup.mjs
+    user: "${BACKUP_UID:?set BACKUP_UID to the owner of the backup folder}:${BACKUP_GID:?set BACKUP_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    environment:
+      SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+      BACKUP_DIR: /backups
+      BACKUP_HOUR: ${BACKUP_HOUR:-3}
+      BACKUP_MAX_MB: ${BACKUP_MAX_MB:-1024}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./deploy/backup/backup.mjs:/app/backup.mjs:ro
+      - ${AIRCHAT_BACKUP_DIR:?set AIRCHAT_BACKUP_DIR to the folder for the backups}:/backups
+    # Unhealthy when there has been no good backup for 30 hours.
+    healthcheck:
+      test: ["CMD", "node", "/app/backup.mjs", "check"]
+      interval: 15m
+      timeout: 20s
+      start_period: 10m
+    logging:
+      driver: json-file
+      options: { max-size: "1m", max-file: "2" }
