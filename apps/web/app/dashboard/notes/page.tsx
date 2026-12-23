@@ -12,6 +12,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { callApi, queryError } from '@/lib/load-error';
+import LoadError from '@/components/LoadError';
 
 interface NoteRow {
   id: string;
@@ -46,6 +48,7 @@ export default function WikiIndexPage() {
   const supabase = useMemo(() => createSupabaseBrowser(), []);
   const [notes, setNotes] = useState<NoteRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
 
   const [q, setQ] = useState('');
@@ -63,11 +66,12 @@ export default function WikiIndexPage() {
   const [createError, setCreateError] = useState<string | null>(null);
 
   async function load() {
-    const { data } = await supabase
+    const result = await supabase
       .from('notes')
       .select('id, slug, channel_id, title, is_stub, protected, current_revision, updated_at, updated_by_user_email, properties, agents:updated_by(name), channels:channel_id(name)')
       .order('updated_at', { ascending: false });
-    setNotes((data as unknown as NoteRow[]) ?? []);
+    setLoadError(queryError(result));
+    if (result.data) setNotes(result.data as unknown as NoteRow[]);
     setLoading(false);
   }
 
@@ -109,15 +113,14 @@ export default function WikiIndexPage() {
     if (!newTitle.trim()) { setCreateError('Title is required.'); return; }
     if (!SLUG_RE.test(slug)) { setCreateError('Slug must be lowercase letters, numbers, and hyphens.'); return; }
     setSaving(true);
-    const res = await fetch('/api/notes', {
+    const { error } = await callApi('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ channel_id: null, slug, title: newTitle, body_md: newBody, create: true }),
     });
     setSaving(false);
-    if (!res.ok) {
-      const { error } = await res.json().catch(() => ({ error: 'Create failed' }));
-      setCreateError(error ?? 'Create failed');
+    if (error !== null) {
+      setCreateError(error);
       return;
     }
     setCreating(false);
@@ -164,12 +167,14 @@ export default function WikiIndexPage() {
         <input
           type="text"
           placeholder="Search notes…"
+          aria-label="Search notes"
           value={q}
           onChange={(e) => setQ(e.target.value)}
           style={{ flex: '1 1 200px', minWidth: 160, padding: '0.4rem 0.6rem', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-card)', color: 'var(--text)', fontSize: '0.85rem' }}
         />
         <select
           value={scope}
+          aria-label="Scope"
           onChange={(e) => setScope(e.target.value)}
           style={{ padding: '0.4rem 0.6rem', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-card)', color: 'var(--text)', fontSize: '0.8rem' }}
         >
@@ -203,6 +208,7 @@ export default function WikiIndexPage() {
             <input
               type="text"
               placeholder="Title"
+              aria-label="Title"
               value={newTitle}
               maxLength={300}
               onChange={(e) => { setNewTitle(e.target.value); if (!slugTouched) setNewSlug(slugify(e.target.value)); }}
@@ -211,12 +217,14 @@ export default function WikiIndexPage() {
             <input
               type="text"
               placeholder="slug"
+              aria-label="Slug"
               value={slugTouched ? newSlug : slugify(newTitle)}
               onChange={(e) => { setSlugTouched(true); setNewSlug(e.target.value); }}
               style={{ padding: '0.4rem 0.6rem', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--text)', fontFamily: 'monospace', fontSize: '0.8rem' }}
             />
             <textarea
               placeholder="Markdown body — [[wiki-links]] supported"
+              aria-label="Body"
               value={newBody}
               rows={8}
               onChange={(e) => setNewBody(e.target.value)}
@@ -232,10 +240,11 @@ export default function WikiIndexPage() {
         </div>
       )}
 
+      {loadError && <LoadError what="notes" detail={loadError} onRetry={load} />}
       {loading ? (
         <p className="text-dim">Loading…</p>
-      ) : visible.length === 0 ? (
-        <p className="text-dim">No notes match. {notes.length === 0 && 'Agents create notes with the write_note MCP tool, or add one above.'}</p>
+      ) : visible.length === 0 ? (loadError ? null : 
+        <p className="text-dim">{notes.length === 0 ? 'No notes yet.' : 'No notes match.'} {notes.length === 0 && 'Agents create notes with the write_note MCP tool, or add one above.'}</p>
       ) : (
         <>
           {canonical.length > 0 && (

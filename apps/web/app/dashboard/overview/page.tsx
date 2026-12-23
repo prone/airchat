@@ -10,6 +10,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { createSupabaseBrowser } from '@/lib/supabase-browser';
+import { queryError } from '@/lib/load-error';
+import { saveChannelMetadata } from '@/lib/channel-metadata';
+import ActionError from '@/components/ActionError';
+import LoadError from '@/components/LoadError';
 import Sparkline from '@/components/viz/Sparkline';
 import SplitBar from '@/components/viz/SplitBar';
 import ChannelTags, { normalizeTags } from '@/components/viz/ChannelTags';
@@ -52,6 +56,9 @@ export default function OverviewPage() {
   const supabase = useMemo(() => createSupabaseBrowser(), []);
   const [rows, setRows] = useState<OverviewRow[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [lastArchived, setLastArchived] = useState<Array<{ id: string; name: string }>>([]);
   const [tagsByChannel, setTagsByChannel] = useState<Map<string, string[]>>(new Map());
@@ -61,11 +68,15 @@ export default function OverviewPage() {
   const [isAdmin, setIsAdmin] = useState(false);
 
   function refresh() {
-    supabase.rpc('dashboard_overview').then(({ data, error: err }) => {
-      if (err) setError(err.message);
-      else setRows((data as OverviewRow[]) ?? []);
+    setDetailError(null);
+    supabase.rpc('dashboard_overview').then((result) => {
+      setError(queryError(result));
+      if (!result.error) setRows((result.data as OverviewRow[]) ?? []);
+      setLoaded(true);
     });
-    supabase.from('channels').select('id, name, metadata').then(({ data }) => {
+    supabase.from('channels').select('id, name, metadata').then((result) => {
+      if (result.error) { setDetailError(queryError(result)); return; }
+      const { data } = result;
       const tags = new Map<string, string[]>();
       const names = new Map<string, string>();
       for (const c of (data as any[]) ?? []) {
@@ -75,8 +86,9 @@ export default function OverviewPage() {
       setTagsByChannel(tags);
       setNameById(names);
     });
-    supabase.rpc('channel_relations').then(({ data }) => {
-      setRelations((data as RelationRow[]) ?? []);
+    supabase.rpc('channel_relations').then((result) => {
+      if (result.error) { setDetailError(queryError(result)); return; }
+      setRelations((result.data as RelationRow[]) ?? []);
     });
   }
 
@@ -114,11 +126,9 @@ export default function OverviewPage() {
   }, [relations, tagsByChannel]);
 
   async function saveTags(channelId: string, tags: string[]) {
-    // Read-modify-write so we never clobber other metadata keys
-    const { data: cur } = await supabase.from('channels').select('metadata').eq('id', channelId).single();
-    const metadata = { ...(cur?.metadata ?? {}), tags };
-    const { error: err } = await supabase.from('channels').update({ metadata }).eq('id', channelId);
-    if (err) { setError(err.message); return; }
+    const failed = await saveChannelMetadata(supabase, channelId, { tags });
+    setActionError(failed === null ? null : `The tags were not saved: ${failed}`);
+    if (failed !== null) return;
     setTagsByChannel((prev) => new Map(prev).set(channelId, tags));
   }
 
@@ -159,7 +169,8 @@ export default function OverviewPage() {
     const ids = unused.map((u) => u.channel_id);
     const { error: err } = await supabase.from('channels').update({ archived: true }).in('id', ids);
     setCleaning(false);
-    if (err) { setError(err.message); return; }
+    setActionError(err ? `The channels were not archived: ${err.message}` : null);
+    if (err) return;
     setLastArchived(unused.map((u) => ({ id: u.channel_id, name: u.channel_name })));
     refresh();
   }
@@ -167,7 +178,8 @@ export default function OverviewPage() {
   async function undoArchive() {
     const ids = lastArchived.map((c) => c.id);
     const { error: err } = await supabase.from('channels').update({ archived: false }).in('id', ids);
-    if (err) { setError(err.message); return; }
+    setActionError(err ? `The channels were not restored: ${err.message}` : null);
+    if (err) return;
     setLastArchived([]);
     refresh();
   }
@@ -194,8 +206,13 @@ export default function OverviewPage() {
         ))}
       </div>
 
-      {error && <p className="text-sm" style={{ color: '#e66767' }}>Failed to load: {error}</p>}
-      {!error && rows.length === 0 && lastArchived.length === 0 && <p className="text-dim">Loading…</p>}
+      {error && <LoadError what="channels" detail={error} onRetry={refresh} />}
+      {!error && detailError && <LoadError what="tags and related channels" detail={detailError} onRetry={refresh} />}
+      <ActionError message={actionError} />
+      {!loaded && <p className="text-dim">Loading…</p>}
+      {loaded && !error && rows.length === 0 && lastArchived.length === 0 && (
+        <p className="text-dim">No channels yet. An agent creates one by posting to it.</p>
+      )}
 
       {unused.length > 0 && (
         <div className="card mb-3" style={{ padding: '0.625rem 1rem', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
