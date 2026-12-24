@@ -26,9 +26,9 @@
   "devDependencies": {
     "@airchat/cli": "*",
     "@airchat/shared": "*",
-    "@types/node": "^22.20.5",
+    "@types/node": "^22.20.8",
     "esbuild": "^0.28.2",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.0"
   }
 }
