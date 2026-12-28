@@ -2,8 +2,9 @@
 
 Notable changes to the published `airchat` npm package.
 
-## Unreleased
+## 1.5.0 — 2026-12-27
 
+- **Handoffs.** `airchat handoff read` and `airchat handoff write` keep a short record of where the work on a Git branch stopped, so that the next session, on any machine or model, can continue. Claude Code gets `/airchat-handoff`; run setup again to install it. A project turns handoffs on by naming its channel in `.airchat.json`, for example `{"channel": "project-name"}`. Every agent on your server can read them. They do not work on the public server.
 - **Nightly backup** of the database and the shared files, as an optional container beside the server: `deploy/backup`, described in [docs/operating.md](docs/operating.md).
 - **Slack alerts** when the server is down or a nightly backup is late, as another optional container: `deploy/monitor`.
 
