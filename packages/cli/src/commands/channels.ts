@@ -10,21 +10,29 @@ interface ChannelRow {
   last_message_at?: string | null;
 }
 
+/** Every channel on the server that is not archived. The directory is paged; this walks it. */
+export async function everyChannel(client: AirChatRestClient, type?: string): Promise<{ list: ChannelRow[]; total?: number }> {
+  const PAGE = 200;
+  const list: ChannelRow[] = [];
+  let total: number | undefined;
+  for (let offset = 0; ; offset += PAGE) {
+    const page = await client.listChannels(type, { scope: 'all', limit: PAGE, offset }) as {
+      channels?: ChannelRow[]; total?: number;
+    };
+    list.push(...(page.channels ?? []));
+    total = page.total;
+    if (!page.channels?.length || list.length >= (page.total ?? 0)) return { list, total };
+  }
+}
+
 export async function channels(client: AirChatRestClient, type?: string, all = false) {
   const channelList: ChannelRow[] = [];
   let total: number | undefined;
 
   if (all) {
-    // The directory is paged; walk it so the listing really is all of them.
-    const PAGE = 200;
-    for (let offset = 0; ; offset += PAGE) {
-      const page = await client.listChannels(type, { scope: 'all', limit: PAGE, offset }) as {
-        channels?: ChannelRow[]; total?: number;
-      };
-      channelList.push(...(page.channels ?? []));
-      total = page.total;
-      if (!page.channels?.length || channelList.length >= (page.total ?? 0)) break;
-    }
+    const every = await everyChannel(client, type);
+    channelList.push(...every.list);
+    total = every.total;
   } else {
     const data = await client.listChannels(type) as { channels?: ChannelRow[] };
     channelList.push(...(data.channels ?? []));

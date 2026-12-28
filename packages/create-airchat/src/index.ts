@@ -15,7 +15,7 @@ const version = typeof __AIRCHAT_VERSION__ === 'string' ? __AIRCHAT_VERSION__ : 
 const CLI_COMMANDS = new Set([
   'doctor', 'check', 'read', 'post', 'whoami', 'dm', 'search', 'status', 'channels', 'agents',
   'usage', 'tasks', 'notes', 'note', 'write-note', 'backlinks', 'summarize', 'gossip', 'peer',
-  'wait', 'conversations', 'conversation', 'mentions', 'ack',
+  'wait', 'conversations', 'conversation', 'mentions', 'ack', 'handoff',
 ]);
 
 const SETUP_HELP = `Set up:

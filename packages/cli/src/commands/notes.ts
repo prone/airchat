@@ -13,7 +13,7 @@ function parseScope(scope: string): string | null {
 }
 
 // Body for write-note: --body, --body-file, or piped stdin (in that order).
-function resolveBody(opts: { body?: string; bodyFile?: string }): string {
+export function resolveBody(opts: { body?: string; bodyFile?: string }): string {
   if (opts.body !== undefined) return opts.body;
   if (opts.bodyFile) return readFileSync(opts.bodyFile, 'utf8');
   if (!process.stdin.isTTY) {

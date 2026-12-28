@@ -16,6 +16,7 @@ import { gossipEnable, gossipDisable, gossipStatus } from './commands/gossip.js'
 import { peerAdd, peerRemove, peerList } from './commands/peer.js';
 import { doctor } from './commands/doctor.js';
 import { notesList, noteRead, noteWrite, noteBacklinks, summarize } from './commands/notes.js';
+import { handoffRead, handoffWrite } from './commands/handoff.js';
 import { usage } from './commands/usage.js';
 import { mentions, ack } from './commands/mentions.js';
 import { installOutputFilter } from './terminal.js';
@@ -245,6 +246,24 @@ export async function run(argv: string[] = process.argv, opts: { version?: strin
     .option('-k, --kind <kind>', 'activity (recent recap) or project (what it is)', 'activity')
     .option('-w, --window <days>', 'Days of history to summarize')
     .action((channel, opts) => summarize(client(), channel, opts));
+
+  const handoff = program
+    .command('handoff')
+    .description('Where the work on this Git branch stopped, for the next session or agent');
+  handoff
+    .command('read', { isDefault: true })
+    .description('Show the handoff for the current branch, and which others are open')
+    .option('-b, --branch <name>', 'Another branch')
+    .action((opts) => handoffRead(client(), opts));
+  handoff
+    .command('write')
+    .description('Save the handoff for the current branch. Text from --body, --body-file, or stdin')
+    .option('-s, --summary <text>', 'One line, shown in lists')
+    .option('-b, --body <text>', 'The handoff (Markdown)')
+    .option('-f, --body-file <path>', 'Read it from a file')
+    .option('-r, --revision <n>', 'The revision being replaced, as "handoff read" shows it')
+    .option('--done', 'Nothing is left to continue')
+    .action((opts) => handoffWrite(client(), opts));
 
   // Gossip subcommands
   const gossipCmd = program

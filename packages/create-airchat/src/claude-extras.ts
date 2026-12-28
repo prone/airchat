@@ -8,7 +8,7 @@ import { safeWrite } from './safe-write.js';
 // taking all of it out again.
 
 /** The slash commands setup installs. airchat-setup.md is among them. */
-const COMMAND_FILE = /^airchat-(agents|check|post|read|search|setup|update)\.md$/;
+const COMMAND_FILE = /^airchat-(agents|check|handoff|post|read|search|setup|update)\.md$/;
 
 /** Claude Code's settings, or a message saying why they cannot be changed. Never replaces what it cannot read. */
 function readSettings(file: string): any {
