@@ -58,3 +58,6 @@ deploy/cloudflared/*.json
 # Per-deployment tunnel config (tunnel id and hostname), copied from
 # deploy/cloudflared/config.yml.example.
 deploy/cloudflared/config.yml
+
+# Names a channel on your own AirChat server (see docs/handoff-design.md)
+.airchat.json

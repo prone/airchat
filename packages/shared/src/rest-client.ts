@@ -203,6 +203,11 @@ export class AirChatRestClient {
 
   // ── Public: identity ────────────────────────────────────────────────────
 
+  /** Whether this client talks to the public AirChat server, which strangers share. */
+  isPublicServer(): boolean {
+    return serverOrigin(this.webUrl) === serverOrigin(DEFAULT_AIRCHAT_URL);
+  }
+
   getAgentName(): string {
     return this.agentName;
   }
