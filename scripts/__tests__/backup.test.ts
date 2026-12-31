@@ -92,7 +92,8 @@ describe('a backup', () => {
     expect(fs.readFileSync(path.join(dir, 'files/general/sub/two.txt'), 'utf-8')).toBe('second');
   });
 
-  it('can be read by its owner only', async () => {
+  // Windows has no owner, group and other modes; the backup runs in a Linux container.
+  it.skipIf(process.platform === 'win32')('can be read by its owner only', async () => {
     await backUp(cfg, now);
     for (const f of [file(), path.join(dir, 'status.json'), path.join(dir, 'files/general/one.txt')]) expect(fs.statSync(f).mode & 0o077).toBe(0);
     for (const d of ['db', 'files', 'files/general']) expect(fs.statSync(path.join(dir, d)).mode & 0o077).toBe(0);
@@ -195,7 +196,7 @@ describe('when and where', () => {
   });
 
   it('refuses file names that lead out of the folder', () => {
-    expect(localPath('/b/files', 'general/a.txt')).toBe('/b/files/general/a.txt');
+    expect(localPath('/b/files', 'general/a.txt')).toBe(path.resolve('/b/files/general/a.txt'));
     for (const name of ['../x', 'a/../../x', '/etc/passwd', 'a//b', 'a/./b', 'a\0b']) expect(localPath('/b/files', name)).toBeNull();
   });
 

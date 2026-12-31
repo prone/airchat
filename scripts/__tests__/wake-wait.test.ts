@@ -26,7 +26,8 @@ const settings = (gate: string) => {
     hooks: { PreToolUse: [{ matcher: '', hooks: [{ type: 'command', command: gate }] }] },
   }));
 };
-const GOOD_GATE = `'${process.execPath}' '${join(SCRIPTS, 'wake-gate.mjs')}'`;
+// Double quotes: cmd.exe on Windows does not know single ones.
+const GOOD_GATE = `"${process.execPath}" "${join(SCRIPTS, 'wake-gate.mjs')}"`;
 
 beforeAll(async () => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'wake-wait-')));

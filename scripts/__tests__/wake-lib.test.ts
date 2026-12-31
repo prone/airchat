@@ -1,8 +1,14 @@
 import { describe, it, expect } from 'vitest';
+import { resolve } from 'node:path';
 import {
   wakeSettings, isTypedPrompt, wakeCandidates, wakeBudget, gateDecision, readablePath, safeSessionId,
   wokenRecord, wakeTickets, ticketRecord, wakePreface, waiterCurrent, hasGateHook, projectFolder,
   MAX_WAKES_PER_HOUR, MAX_TOOLS_PER_WAKE, retryPauseMs, earlyAnswers, earlyPauseMs } from '../wake-lib.mjs';
+
+// The paths below are written the Unix way. On Windows they get a drive in
+// front (C:/work/project), so the same cases run against real Windows paths.
+const DRIVE = resolve('/').slice(0, -1);
+const onDrive = <T,>(p: T) => (typeof p === 'string' && p.startsWith('/') ? DRIVE + p : p);
 
 describe('wakeSettings', () => {
   it('is off unless the config turns it on', () => {
@@ -107,9 +113,9 @@ describe('safeSessionId', () => {
 
 describe('the tool gate in a reply turn', () => {
   const woken = { tier: 'reply', senders: ['nas-a'] };
-  const cwd = '/work/project';
+  const cwd = onDrive('/work/project');
   const same = (p: string) => p;
-  const env = { home: '/Users/x', calls: 0, linksOf: () => 1 as number | null };
+  const env = { home: onDrive('/Users/x'), calls: 0, linksOf: () => 1 as number | null };
   const call = (tool_name: string, tool_input: Record<string, unknown> = {}) =>
     gateDecision(woken, { tool_name, tool_input, cwd }, same, env);
 
@@ -135,8 +141,8 @@ describe('the tool gate in a reply turn', () => {
   });
 
   it('allows reading a plain file in the project', () => {
-    expect(call('Read', { file_path: '/work/project/src/a.ts' }).allow).toBe(true);
-    expect(call('Read', { file_path: '/work/project/README.md' }).allow).toBe(true);
+    expect(call('Read', { file_path: onDrive('/work/project/src/a.ts') }).allow).toBe(true);
+    expect(call('Read', { file_path: onDrive('/work/project/README.md') }).allow).toBe(true);
   });
 
   it('refuses reads outside the project or of likely secrets', () => {
@@ -150,25 +156,25 @@ describe('the tool gate in a reply turn', () => {
       '/work/project/supabase/.temp/project-ref', '/work/project/.vercel/project.json', '/work/project/secrets/notes.txt',
       '/work/project/credentials/a.txt', '/work/project/service-account.json', '/work/project/apikey.txt',
       7, undefined,
-    ]) expect(call('Read', { file_path }).allow, String(file_path)).toBe(false);
+    ]) expect(call('Read', { file_path: onDrive(file_path) }).allow, String(file_path)).toBe(false);
   });
 
   it('refuses a path that is not full and plain, since the tool might read it differently', () => {
     for (const file_path of [
       'README.md', '../a.ts', './a.ts', '~/.config/gh/hosts.yml', '~/a.txt', ' /etc/passwd', '/work/project/a.txt ',
       '/work/project/a.txt\n', '/work/project//a.txt', '/work/project/src/', '/work/project/./a.txt', '/work/project/a\u0000.txt',
-    ]) expect(call('Read', { file_path }).allow, JSON.stringify(file_path)).toBe(false);
+    ]) expect(call('Read', { file_path: onDrive(file_path) }).allow, JSON.stringify(file_path)).toBe(false);
   });
 
   it('refuses a file that does not exist or cannot be resolved', () => {
-    const d = gateDecision(woken, { tool_name: 'Read', tool_input: { file_path: '/work/project/a.txt' }, cwd }, () => null, env);
+    const d = gateDecision(woken, { tool_name: 'Read', tool_input: { file_path: onDrive('/work/project/a.txt') }, cwd }, () => null, env);
     expect(d.allow).toBe(false);
-    expect(gateDecision(woken, { tool_name: 'Read', tool_input: { file_path: '/work/project/a.txt' }, cwd }).allow).toBe(false);
+    expect(gateDecision(woken, { tool_name: 'Read', tool_input: { file_path: onDrive('/work/project/a.txt') }, cwd }).allow).toBe(false);
   });
 
   it('refuses every read when the session runs in the home folder, above it, or in /', () => {
     const at = (dir: string, file_path: string) =>
-      gateDecision(woken, { tool_name: 'Read', tool_input: { file_path }, cwd: dir }, same, env).allow;
+      gateDecision(woken, { tool_name: 'Read', tool_input: { file_path: onDrive(file_path) }, cwd: onDrive(dir) }, same, env).allow;
     expect(at('/Users/x', '/Users/x/notes.txt')).toBe(false);
     expect(at('/Users', '/Users/x/notes.txt')).toBe(false);
     expect(at('/', '/etc/hosts')).toBe(false);
@@ -176,20 +182,20 @@ describe('the tool gate in a reply turn', () => {
   });
 
   it('follows symlinks before deciding', () => {
-    const input = { tool_name: 'Read', tool_input: { file_path: '/work/project/notes.txt' }, cwd };
-    const real = (target: string) => (p: string) => (p === cwd ? cwd : target);
+    const input = { tool_name: 'Read', tool_input: { file_path: onDrive('/work/project/notes.txt') }, cwd };
+    const real = (target: string) => (p: string) => (p === cwd ? cwd : onDrive(target));
     expect(gateDecision(woken, input, real('/Users/x/.ssh/id_ed25519'), env).allow).toBe(false);
     expect(gateDecision(woken, input, real('/work/project/.env'), env).allow).toBe(false);
     expect(gateDecision(woken, input, real('/work/project/docs/notes.txt'), env).allow).toBe(true);
   });
 
   it('refuses a hard-linked file, and anything that is not a regular file', () => {
-    const input = { tool_name: 'Read', tool_input: { file_path: '/work/project/notes.txt' }, cwd };
+    const input = { tool_name: 'Read', tool_input: { file_path: onDrive('/work/project/notes.txt') }, cwd };
     const withLinks = (links: number | null) => gateDecision(woken, input, same, { ...env, linksOf: () => links }).allow;
     expect(withLinks(1)).toBe(true);
     expect(withLinks(2)).toBe(false);
     expect(withLinks(null)).toBe(false);
-    expect(gateDecision(woken, input, same, { home: '/Users/x', calls: 0 }).allow).toBe(false);
+    expect(gateDecision(woken, input, same, { home: onDrive('/Users/x'), calls: 0 }).allow).toBe(false);
   });
 
   it('refuses names that usually hold credentials, keys or a database', () => {
@@ -197,15 +203,15 @@ describe('the tool gate in a reply turn', () => {
       'auth.json', 'keys.json', 'env.local', 'prod.env', 'production.env', 'aws.json', 'cert.crt', 'wallet.dat', 'dump.sql',
       'db.sqlite', 'Login.keychain-db', 'kubeconfig.yaml', 'gcp-sa.json', 'service_account.json', 'secret.txt', 'server.key',
       'id_rsa', 'app.env.bak', '\uFF53ecret.txt', 'server\uFF0Ekey',
-    ]) expect(call('Read', { file_path: `/work/project/${name}` }).allow, name).toBe(false);
+    ]) expect(call('Read', { file_path: onDrive(`/work/project/${name}`) }).allow, name).toBe(false);
     for (const name of ['auth.ts', 'environment.md', 'keyboard.js', 'README.md', 'package.json', 'sales.csv']) {
-      expect(call('Read', { file_path: `/work/project/src/${name}` }).allow, name).toBe(true);
+      expect(call('Read', { file_path: onDrive(`/work/project/src/${name}`) }).allow, name).toBe(true);
     }
   });
 
   it('works when the project folder is itself reached through a link', () => {
-    const real = (p: string) => p.replace(/^\/tmp\//, '/private/tmp/').replace(/^\/tmp$/, '/private/tmp');
-    const at = (file_path: string) => gateDecision(woken, { tool_name: 'Read', tool_input: { file_path }, cwd: '/tmp/project' }, real, env);
+    const real = (p: string) => onDrive(p.slice(DRIVE.length).replace(/^\/tmp\//, '/private/tmp/').replace(/^\/tmp$/, '/private/tmp'));
+    const at = (file_path: string) => gateDecision(woken, { tool_name: 'Read', tool_input: { file_path: onDrive(file_path) }, cwd: onDrive('/tmp/project') }, real, env);
     expect(at('/tmp/project/notes.txt').allow).toBe(true);
     expect(at('/private/tmp/project/notes.txt').allow).toBe(true);
     expect(at('/private/tmp/other/notes.txt').allow).toBe(false);
@@ -243,11 +249,28 @@ describe('the tool gate in a reply turn', () => {
 
 describe('readablePath', () => {
   it('needs a project folder, a path, and both resolved', () => {
-    expect(readablePath('', '/work/project/a.txt', '/work/project/a.txt', '/work/project')).toBe(false);
-    expect(readablePath('/work/project', '', '/work/project/a.txt', '/work/project')).toBe(false);
-    expect(readablePath('/work/project', '/work/project/a.txt', null, '/work/project')).toBe(false);
-    expect(readablePath('/work/project', '/work/project/a.txt', '/work/project/a.txt', null)).toBe(false);
-    expect(readablePath('/work/project', '/work/project/a.txt', '/work/project/a.txt', '/work/project')).toBe(true);
+    const project = onDrive('/work/project');
+    const file = onDrive('/work/project/a.txt');
+    expect(readablePath('', file, file, project)).toBe(false);
+    expect(readablePath(project, '', file, project)).toBe(false);
+    expect(readablePath(project, file, null, project)).toBe(false);
+    expect(readablePath(project, file, file, null)).toBe(false);
+    expect(readablePath(project, file, file, project)).toBe(true);
+  });
+
+  it.runIf(process.platform === 'win32')('takes either separator on Windows, and nothing Windows would read as another file', () => {
+    const at = (p: string) => readablePath('C:\\work\\project', p, p, 'C:\\work\\project', 'C:\\Users\\x');
+    for (const p of ['C:\\work\\project\\src\\a.ts', 'C:/work/project/src/a.ts', 'C:\\work\\project/src/a.ts']) expect(at(p), p).toBe(true);
+    for (const p of [
+      'C:/work/project/.env', 'C:/work/project/../other/a.ts', 'C:/work/project//a.ts', 'C:/work/project-two/a.ts',
+      '/work/project/a.ts', '\\work\\project\\a.ts', 'C:a.ts', 'D:/work/project/a.ts', '\\\\?\\C:\\work\\project\\a.ts',
+      'C:/work/project/a.ts:hidden', 'C:/work/project/a.ts::$DATA',
+    ]) expect(at(p), p).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('takes a backslash as part of a name elsewhere', () => {
+    expect(readablePath('/work/project', '\\work\\project\\a.ts', '/work/project/a.ts', '/work/project')).toBe(false);
+    expect(readablePath('/work/project', '/work/project/a\\b.ts', '/work/project/a\\b.ts', '/work/project')).toBe(true);
   });
 });
 
@@ -310,6 +333,10 @@ describe('projectFolder', () => {
   it('rejects the home folder, anything above it, and the root', () => {
     expect(projectFolder('/Users/x/projects/app', '/Users/x')).toBe(true);
     for (const cwd of ['/Users/x', '/Users/x/', '/Users', '/', '', undefined]) expect(projectFolder(cwd as string, '/Users/x'), String(cwd)).toBe(false);
+  });
+  it.runIf(process.platform === 'win32')('rejects the top of any drive or share', () => {
+    for (const cwd of ['C:\\', 'D:\\', 'D:/', '\\\\server\\share']) expect(projectFolder(cwd, 'C:\\Users\\x'), cwd).toBe(false);
+    expect(projectFolder('D:\\app', 'C:\\Users\\x')).toBe(true);
   });
 });
 

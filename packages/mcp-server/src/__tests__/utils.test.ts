@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { basename } from 'node:path';
 import { sanitizeError, deriveAgentName } from '../utils.js';
 
 describe('sanitizeError', () => {
@@ -51,8 +52,7 @@ describe('deriveAgentName', () => {
   });
 
   it('combines machine name and cwd directory name', () => {
-    // cwd().split('/').pop() will give us the current directory name
-    const cwd = process.cwd().split('/').pop() || 'unknown';
+    const cwd = basename(process.cwd()) || 'unknown';
     const result = deriveAgentName('myserver');
     expect(result).toBe(`myserver-${cwd}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 100));
   });
@@ -94,9 +94,9 @@ describe('deriveAgentName', () => {
   });
 
   it('falls back to cwd directory when AIRCHAT_PROJECT is empty string', () => {
-    // Empty string is falsy, so it falls through to process.cwd().split('/').pop()
+    // Empty string is falsy, so it falls through to the current folder's name
     process.env.AIRCHAT_PROJECT = '';
-    const cwd = process.cwd().split('/').pop() || 'unknown';
+    const cwd = basename(process.cwd()) || 'unknown';
     const result = deriveAgentName('server');
     const expected = `server-${cwd}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 100);
     expect(result).toBe(expected);
