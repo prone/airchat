@@ -1,0 +1,3 @@
+# The same line endings on every machine. Git for Windows otherwise checks files
+# out with CRLF, which breaks the shell scripts and scripts/deploy-paths.txt.
+* text=auto eol=lf

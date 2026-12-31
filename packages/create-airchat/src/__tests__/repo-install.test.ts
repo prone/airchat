@@ -7,7 +7,8 @@ import { fetchRepo, probeMcpServer, upgradeTarget } from '../repo-install.js';
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'airchat-repo-')); });
-afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+// Windows keeps the folder of a process that was just stopped for a moment. Only the async rm retries that.
+afterEach(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
 describe('probeMcpServer', () => {
   const probe = (code: string, timeoutMs = 5000) => {
@@ -15,7 +16,7 @@ describe('probeMcpServer', () => {
     fs.writeFileSync(file, code);
     // The "tsx" of this launch runs the script it is given, like the real one.
     const tsx = path.join(dir, 'tsx.mjs');
-    fs.writeFileSync(tsx, 'await import(process.argv[2]);');
+    fs.writeFileSync(tsx, `import { pathToFileURL } from 'node:url'; await import(pathToFileURL(process.argv[2]));`);
     return probeMcpServer({ nodePath: process.execPath, tsxPath: tsx, serverPath: file }, dir, timeoutMs);
   };
   it('passes a server that answers initialize', async () => {

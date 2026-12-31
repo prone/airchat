@@ -13,7 +13,7 @@
 // The tool rules are enforced by a PreToolUse hook, not by asking the model
 // to behave, so they hold even if the message talks the model round.
 
-import { resolve, sep, isAbsolute } from 'node:path';
+import { resolve, sep, isAbsolute, parse } from 'node:path';
 
 export const DIRECT_MESSAGES_CHANNEL = 'direct-messages';
 export const MAX_WAKES_PER_HOUR = 6;
@@ -293,7 +293,8 @@ function plainFileIn(base, candidate) {
 export function projectFolder(cwd, home) {
   if (typeof cwd !== 'string' || !cwd) return false;
   const folder = resolve(cwd);
-  if (folder === resolve(sep)) return false;
+  // "/", or on Windows the top of any drive or network share.
+  if (folder === parse(folder).root) return false;
   const homes = (Array.isArray(home) ? home : [home]).filter((h) => typeof h === 'string' && h);
   return !homes.some((h) => isInside(folder, resolve(h)));
 }
@@ -320,12 +321,18 @@ export function readablePath(cwd, filePath, realPath, realCwd, home = null) {
   if (typeof realPath !== 'string' || !realPath || typeof realCwd !== 'string' || !realCwd) return false;
   // eslint-disable-next-line no-control-regex
   if (filePath !== filePath.trim() || /[\u0000-\u001f\u007f]/.test(filePath)) return false;
-  if (!isAbsolute(filePath) || resolve(filePath) !== filePath) return false;
+  // Windows takes "/" and "\" as the same separator, so C:/a/b is as plain as
+  // C:\a\b. Elsewhere a backslash is an ordinary character in a name.
+  const plain = sep === '\\' ? filePath.replaceAll('/', sep) : filePath;
+  if (!isAbsolute(plain) || resolve(plain) !== plain) return false;
+  // On Windows "notes.txt:x" is a second, hidden stream of notes.txt, which no
+  // listing shows. A colon belongs only in the drive.
+  if (sep === '\\' && plain.slice(parse(plain).root.length).includes(':')) return false;
 
   const root = resolve(cwd);
   const realRoot = resolve(realCwd);
   if (!projectFolder(root, home) || !projectFolder(realRoot, home)) return false;
-  if (!plainFileIn(root, filePath) && !plainFileIn(realRoot, filePath)) return false;
+  if (!plainFileIn(root, plain) && !plainFileIn(realRoot, plain)) return false;
   return plainFileIn(realRoot, resolve(realPath));
 }
 

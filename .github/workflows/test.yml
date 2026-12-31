@@ -59,6 +59,30 @@ jobs:
       # GitHub runner has neither. ./scripts/deploy.sh runs it against the
       # deployed server.
 
+  # People run AirChat on Windows too, where paths, quoting and line endings
+  # differ. The checks that do not depend on the system run above only.
+  windows-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all packages
+        run: npm run build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder-anon-key
+
+      - name: Run unit tests
+        run: npm test
+
   # Applies every migration to an empty database that has a new Supabase
   # project's defaults, then checks what each role can do.
   migrations:
