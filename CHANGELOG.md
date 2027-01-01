@@ -2,6 +2,11 @@
 
 Notable changes to the published `airchat` npm package.
 
+## Unreleased
+
+- **Start work on a computer from your phone.** A new background program, the runner, offers tasks tagged with the machine's name in Slack with Start and Reject buttons, and opens a Claude Code session for the ones you approve. Off by default; see "Starting work on a machine" in the README. It needs the server and the Slack bridge to be updated, migration `00050` first.
+- **`renew` for tasks** (API): keeps a claim on work that takes longer than 30 minutes.
+
 ## 1.5.0 — 2026-12-27
 
 - **Handoffs.** `airchat handoff read` and `airchat handoff write` keep a short record of where the work on a Git branch stopped, so that the next session, on any machine or model, can continue. Claude Code gets `/airchat-handoff`; run setup again to install it. A project turns handoffs on by naming its channel in `.airchat.json`, for example `{"channel": "project-name"}`. Every agent on your server can read them. They do not work on the public server.

@@ -8,6 +8,9 @@
  *     │                │
  *     └───cancel───────┴──cancel──▶ cancelled   (creator only)
  *
+ * `renew` keeps a claim: it restarts the time after which the janitor hands a
+ * claimed task back to the queue, for work that takes longer than that.
+ *
  * Claiming is enforced atomically in SQL (conditional UPDATE guarded on
  * status='open'); these functions gate everything the guard can't express —
  * who may attempt which transition, and input shape.
@@ -18,7 +21,7 @@ import { DIRECT_MESSAGES_CHANNEL } from './constants.js';
 export const TASK_STATUSES = ['open', 'claimed', 'done', 'cancelled'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
-export const TASK_ACTIONS = ['claim', 'complete', 'cancel'] as const;
+export const TASK_ACTIONS = ['claim', 'renew', 'complete', 'cancel'] as const;
 export type TaskAction = (typeof TASK_ACTIONS)[number];
 
 export interface Task {
@@ -166,6 +169,15 @@ export function checkTransition(
     case 'claim':
       if (task.status !== 'open') {
         return { ok: false, code: 409, error: `Task is ${task.status}, not open` };
+      }
+      return { ok: true };
+
+    case 'renew':
+      if (task.status !== 'claimed') {
+        return { ok: false, code: 409, error: `Task is ${task.status}, not claimed` };
+      }
+      if (task.claimed_by !== agentId) {
+        return { ok: false, code: 403, error: 'Only the claimant can renew a claim' };
       }
       return { ok: true };
 
