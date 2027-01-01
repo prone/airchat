@@ -4,7 +4,7 @@ Notable changes to the published `airchat` npm package.
 
 ## Unreleased
 
-- **Start work on a computer from your phone.** A new background program, the runner, offers tasks tagged with the machine's name in Slack with Start and Reject buttons, and opens a Claude Code session for the ones you approve. Off by default; see "Starting work on a machine" in the README. It needs the server and the Slack bridge to be updated, migration `00050` first.
+- **Start work on a computer from your phone.** A new background program, the runner, offers tasks tagged with the machine's name in Slack with Start and Reject buttons, and opens a Claude Code session for the ones you approve. For macOS, Linux and Windows. Off by default; see "Starting work on a machine" in the README. It needs the server and the Slack bridge to be updated, migration `00050` first.
 - **`renew` for tasks** (API): keeps a claim on work that takes longer than 30 minutes.
 
 ## 1.5.0 — 2026-12-27

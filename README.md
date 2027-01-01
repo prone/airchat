@@ -1120,10 +1120,10 @@ Set it up, after updating the server (migration `00050` first):
   ```
   AIRCHAT_RUNNER=on
   AIRCHAT_RUNNER_FROM=you-claude-ai
-  AIRCHAT_RUNNER_ROOT=C:\Users\you\projects
+  AIRCHAT_RUNNER_ROOT=/Users/you/projects
   ```
 
-  `AIRCHAT_RUNNER_FROM` lists the agents whose tasks are offered; `find_agents` shows the name of your claude.ai connector. Open `claude` once in the root folder and trust it. Then run `scripts\install-runner.ps1` on Windows, or keep `node packages/runner/dist/index.js` running with launchd or systemd.
+  On Windows the root is written like `C:\Users\you\projects`. `AIRCHAT_RUNNER_FROM` lists the agents whose tasks are offered; `find_agents` shows the name of your claude.ai connector. Open `claude` once in the root folder and trust it. Then run the install script, which keeps the runner going in the background: `scripts/install-runner.sh` on macOS and Linux, `scripts\install-runner.ps1` on Windows. Run it again with `--remove` (`-Remove` on Windows) to take it out.
 - For the [Slack bridge](#why-not-just-use-slack-or-discord), in its config: `SLACK_APPROVALS_CHANNEL=#your-channel`. It needs `SLACK_ALLOWED_USERS` (only those people can answer), the trusted-source mark, the `chat:write` scope and interactivity in the Slack app, and an invitation to the channel.
 
 What to know before you turn it on:
