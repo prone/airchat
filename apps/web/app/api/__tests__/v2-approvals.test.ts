@@ -3,25 +3,25 @@ import { NextRequest } from 'next/server';
 
 /** Who may ask, answer and report: an answer stands for a person's. */
 const ID = '11111111-1111-4111-8111-111111111111';
-const state: { auth: any; task: any; card: any } = { auth: null, task: null, card: null };
+const state: { auth: any; task: any; card: any; others: any[]; found: boolean; cancelError: any } = { auth: null, task: null, card: null, others: [], found: true, cancelError: null };
 const writes: any[] = [];
 
 /** Enough of the query builder to see which table write a request leads to. */
-function query() {
+function query(table: string) {
   const q: any = { filters: {} };
-  for (const name of ['select', 'order', 'limit', 'gt', 'lt', 'or']) q[name] = () => q;
+  for (const name of ['select', 'order', 'limit', 'gt', 'lt', 'or', 'in', 'is', 'neq']) q[name] = () => q;
   q.eq = (k: string, v: unknown) => { q.filters[k] = v; return q; };
-  q.update = (values: any) => { writes.push({ update: values, filters: q.filters }); return q; };
+  q.update = (values: any) => { writes.push({ table, update: values, filters: q.filters }); return q; };
   q.upsert = (values: any, options: any) => { writes.push({ upsert: values, options }); return q; };
-  q.single = q.maybeSingle = async () => ({ data: { id: ID, name: 'phone' }, error: null });
-  q.then = (done: any) => done({ data: [], error: null });
+  q.single = q.maybeSingle = async () => ({ data: state.found ? { id: ID, task_id: 't-1', name: 'phone' } : null, error: null });
+  q.then = (done: any) => done(table === 'tasks' ? { data: null, error: state.cancelError } : { data: state.others, error: null });
   return q;
 }
 vi.mock('@/lib/api-v2-auth', () => ({
   authenticateAgent: async () => state.auth,
   isAuthError: () => false,
   checkAgentRateLimit: () => null,
-  getSupabaseClient: () => ({ from: () => query() }),
+  getSupabaseClient: () => ({ from: (table: string) => query(table) }),
   getStorageAdapter: () => ({ forAgent: () => ({
     getTask: async () => state.task, getOwnCard: async () => state.card, findChannelById: async () => ({ name: 'project-x' }),
   }) }),
@@ -39,6 +39,7 @@ const bridge = { agentId: 'b-1', agentName: 'nas-slack-bridge', machineId: 'n', 
 
 beforeEach(() => {
   writes.length = 0;
+  Object.assign(state, { others: [], found: true, cancelError: null });
   state.auth = runner;
   state.card = { capabilities: ['pc'] };
   state.task = { id: ID, title: 'Real title', status: 'open', capability_tags: ['pc'], created_by: 'p-1', channel_id: 'c' };
@@ -97,6 +98,33 @@ describe('answering', () => {
     state.auth = bridge;
     expect((await change(yes)).status).toBe(200);
     expect(writes[0]).toMatchObject({ update: { status: 'approved', decided_by: 'U012AB3CD' }, filters: { id: ID, status: 'pending' } });
+  });
+  describe('with a no', () => {
+    const no = { ...yes, decision: 'rejected' };
+    const cancels = () => writes.filter((w) => w.table === 'tasks');
+    beforeEach(() => { state.auth = bridge; });
+    it('cancels the task, unless somebody already works on it', async () => {
+      expect((await change(no)).status).toBe(200);
+      expect(cancels()).toEqual([{ table: 'tasks', update: { status: 'cancelled' }, filters: { id: 't-1', status: 'open' } }]);
+    });
+    it('leaves the task while another question about it is open', async () => {
+      state.others = [{ id: 'a-2' }];
+      expect((await change(no)).status).toBe(200);
+      expect(cancels()).toEqual([]);
+    });
+    it('cancels nothing when the answer did not count, or was a yes', async () => {
+      expect((await change(yes)).status).toBe(200);
+      state.found = false;
+      expect((await change(no)).status).toBe(409);
+      expect(cancels()).toEqual([]);
+    });
+    it('stands even when the task could not be cancelled', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      state.cancelError = { message: 'down' };
+      expect((await change(no)).status).toBe(200);
+      expect(log).toHaveBeenCalledOnce();
+      log.mockRestore();
+    });
   });
   it('checks what it is sent', async () => {
     state.auth = bridge;

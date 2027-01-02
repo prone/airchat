@@ -21,6 +21,8 @@ export interface ApprovalRow {
   slack_ts: string | null;
   updated_at: string;
   runner: { name: string } | null;
+  /** Missing from a server older than this bridge. */
+  task?: { status: string } | null;
 }
 
 export interface SlackPoster {
@@ -42,7 +44,7 @@ const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;
 const person = (row: ApprovalRow) => (row.decided_by && /^[UW][A-Z0-9]+$/.test(row.decided_by) ? `<@${row.decided_by}>` : 'you');
 
 function outcome(row: ApprovalRow): string {
-  if (row.status === 'rejected') return `:no_entry_sign: Rejected by ${person(row)}`;
+  if (row.status === 'rejected') return `:no_entry_sign: Rejected by ${person(row)}${row.task?.status === 'cancelled' ? '. The task is cancelled.' : ''}`;
   if (row.status === 'refused') return ':warning: This task cannot be started on the computer. Change the task or the note, and it is looked at again within a few minutes.';
   if (row.status === 'expired') return ':hourglass: Nobody answered within 24 hours. Post the task again to be asked again.';
   switch (row.run_status) {

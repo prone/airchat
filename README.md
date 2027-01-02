@@ -1107,7 +1107,7 @@ claude mcp add airchat -s user `
 A message reaches sessions that exist. To start a new one, for example to send a plan from your phone to the computer at home, run the **runner** there. It is off by default.
 
 1. Ask Claude on your phone to post the plan as a task tagged with the machine's name (its `MACHINE_NAME`).
-2. The runner sees it and asks in Slack: the title, the folder, the start of the plan, and **Start** / **Reject**.
+2. The runner sees it and asks in Slack: the title, the folder, the start of the plan, and **Start** / **Reject**. Reject also cancels the task, unless an agent already works on it or another question about it is still open.
 3. After Start it opens a Claude Code background session in that folder. Replies in the Slack thread say when it starts, waits for you, finishes or fails. At the computer, `claude agents` lists the session and `claude attach` opens it.
 
 **The folder** is the channel's name without `project-`, or the one named on a line `Folder: my-app` in the task. It is always directly inside `AIRCHAT_RUNNER_ROOT`, and is created if it does not exist. If a task cannot be offered, for example because a linked note is missing, Slack says why.

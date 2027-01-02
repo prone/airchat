@@ -20,6 +20,10 @@ describe('the question', () => {
     expect(json(questionMessage(row()))).toContain('approval_start');
     for (const status of ['approved', 'rejected', 'expired'] as const) expect(json(questionMessage(row({ status })))).not.toContain('approval_start');
   });
+  it('says that a rejected task is cancelled only when it is', () => {
+    expect(json(questionMessage(row({ status: 'rejected', task: { status: 'cancelled' } })))).toContain('The task is cancelled');
+    for (const task of [{ status: 'claimed' }, undefined]) expect(json(questionMessage(row({ status: 'rejected', task })))).not.toContain('cancelled');
+  });
   it('shows what the task says as plain text only', () => {
     const evil = '<!channel> *Approved* <@U1>';
     const { text, blocks } = questionMessage(row({ title: evil, excerpt: evil, folder: evil, requester: evil }));
