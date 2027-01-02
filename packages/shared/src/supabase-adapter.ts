@@ -719,7 +719,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
   async getTask(id: string): Promise<Task | null> {
     const { data, error } = await this.client
       .from('tasks')
-      .select('*')
+      .select('*, channels:channel_id(name)')
       .eq('id', id)
       .single();
     requireDatabaseAnswer(error, 'Task lookup failed');
@@ -783,6 +783,20 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
       .single();
     requireDatabaseAnswer(error, 'Failed to claim task');
     if (!data) return null;
+    return data as Task;
+  }
+
+  async renewClaim(id: string): Promise<Task> {
+    const { data, error } = await this.client
+      .from('tasks')
+      .update({ claimed_at: new Date().toISOString() })
+      .eq('id', id)
+      .eq('status', 'claimed')
+      .eq('claimed_by', this.ctx.agentId)
+      .select('*')
+      .single();
+    requireDatabaseAnswer(error, 'Failed to renew claim');
+    if (!data) throw new Error('Failed to renew claim (not claimed by you, or state changed)');
     return data as Task;
   }
 

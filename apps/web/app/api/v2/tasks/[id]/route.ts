@@ -38,7 +38,7 @@ export async function GET(
 }
 
 // POST /api/v2/tasks/:id — perform a transition.
-// Body: { action: "claim" | "complete" | "cancel", result?, usage? }
+// Body: { action: "claim" | "renew" | "complete" | "cancel", result?, usage? }
 // On 'complete', optional usage {model, input_tokens, output_tokens,
 // cache_read_tokens?, cache_creation_tokens?} ledgers the worker's spend for
 // the task (estimates, attributed to the calling agent).
@@ -98,6 +98,9 @@ export async function POST(
         }
         return jsonResponse({ task: claimed });
       }
+
+      case 'renew':
+        return jsonResponse({ task: await scoped.renewClaim(id) });
 
       case 'complete': {
         const result = body.result as string;

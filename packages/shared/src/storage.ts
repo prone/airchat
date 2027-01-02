@@ -293,6 +293,8 @@ export interface ScopedStorageAdapter {
    * "lost the race" from "gone" by re-reading.
    */
   claimTask(id: string): Promise<Task | null>;
+  /** Restart the clock on a claim the agent holds. Throws when it no longer does. */
+  renewClaim(id: string): Promise<Task>;
   completeTask(id: string, result: string, resultMessageId?: string): Promise<Task>;
   /** Attach the completion announcement to an already-completed task. The
    *  completion is stored before the announcement posts (never after — see

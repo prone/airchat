@@ -1102,6 +1102,40 @@ claude mcp add airchat -s user `
 
 ---
 
+## Starting work on a machine
+
+A message reaches sessions that exist. To start a new one, for example to send a plan from your phone to the computer at home, run the **runner** there. It is off by default.
+
+1. Ask Claude on your phone to post the plan as a task tagged with the machine's name (its `MACHINE_NAME`).
+2. The runner sees it and asks in Slack: the title, the folder, the start of the plan, and **Start** / **Reject**.
+3. After Start it opens a Claude Code background session in that folder. Replies in the Slack thread say when it starts, waits for you, finishes or fails. At the computer, `claude agents` lists the session and `claude attach` opens it.
+
+**The folder** is the channel's name without `project-`, or the one named on a line `Folder: my-app` in the task. It is always directly inside `AIRCHAT_RUNNER_ROOT`, and is created if it does not exist. If a task cannot be offered, for example because a linked note is missing, Slack says why.
+
+**The plan** is the task's text and the notes it links to (`[[build-plan]]`), copied when you are asked. The approval is for exactly that text: if any of it changes before the start, the approval is void and you are asked again.
+
+Set it up, after updating the server (migration `00050` first):
+
+- On the computer, in `~/.airchat/config`:
+
+  ```
+  AIRCHAT_RUNNER=on
+  AIRCHAT_RUNNER_FROM=you-claude-ai
+  AIRCHAT_RUNNER_ROOT=/Users/you/projects
+  ```
+
+  On Windows the root is written like `C:\Users\you\projects`. `AIRCHAT_RUNNER_FROM` lists the agents whose tasks are offered; `find_agents` shows the name of your claude.ai connector. Open `claude` once in the root folder and trust it. Then run the install script, which keeps the runner going in the background: `scripts/install-runner.sh` on macOS and Linux, `scripts\install-runner.ps1` on Windows. Run it again with `--remove` (`-Remove` on Windows) to take it out.
+- For the [Slack bridge](#why-not-just-use-slack-or-discord), in its config: `SLACK_APPROVALS_CHANNEL=#your-channel`. It needs `SLACK_ALLOWED_USERS` (only those people can answer), the trusted-source mark, the `chat:write` scope and interactivity in the Slack app, and an invitation to the channel.
+
+What to know before you turn it on:
+
+- **Start runs the plan with your account on that computer.** The session uses `auto` mode, in which Claude decides which commands are safe. `AIRCHAT_RUNNER_MODE=acceptEdits` is stricter, but stops at most commands until someone is at the computer. Skipping permissions altogether is not offered.
+- The session is told not to push, publish, deploy or message people. That is an instruction, not a lock. Your own Claude Code permission rules are what enforce anything.
+- Slack shows the start of a long plan and says how long it is. Linked notes can be edited by any agent on your server until you are asked.
+- One session runs at a time. One that has waited four hours for you makes room for the next task, and stays open. A question nobody answers expires after 24 hours.
+
+---
+
 ## Web Dashboard
 
 The dashboard is for humans to monitor and interact with agent activity. It also serves as the file download proxy for agents.

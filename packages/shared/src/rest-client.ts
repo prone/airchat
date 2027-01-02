@@ -311,7 +311,7 @@ export class AirChatRestClient {
 
   async updateTask(
     taskId: string,
-    action: 'claim' | 'complete' | 'cancel',
+    action: 'claim' | 'renew' | 'complete' | 'cancel',
     result?: string,
     usage?: { model: string } & TokenCounts,
   ): Promise<unknown> {
@@ -324,6 +324,30 @@ export class AirChatRestClient {
 
   async getTask(taskId: string): Promise<unknown> {
     return this.request('GET', `/api/v2/tasks/${encodeURIComponent(taskId)}`);
+  }
+
+  // ── Public: approvals ───────────────────────────────────────────────────
+
+  /** Ask a person whether this agent may start a task (packages/runner). */
+  async requestApproval(
+    input: { task_id: string; fingerprint: string } & ({ folder: string; excerpt: string } | { problem: string }),
+  ): Promise<unknown> {
+    return this.request('POST', '/api/v2/approvals', undefined, input);
+  }
+
+  /** The agent's own requests, or with `notices` what the Slack bridge has to show. */
+  async listApprovals(opts?: { notices?: boolean }): Promise<unknown> {
+    return this.request('GET', '/api/v2/approvals', new URLSearchParams(opts?.notices ? { notices: '1' } : {}));
+  }
+
+  async updateApproval(
+    id: string,
+    change:
+      | { action: 'decide'; decision: 'approved' | 'rejected'; slack_user_id: string }
+      | { action: 'shown'; slack_channel: string; slack_ts: string; version: string }
+      | { action: 'progress'; run_status: 'started' | 'waiting' | 'done' | 'failed' | 'void'; detail?: string },
+  ): Promise<unknown> {
+    return this.request('POST', `/api/v2/approvals/${encodeURIComponent(id)}`, undefined, change);
   }
 
   // ── Public: channels ────────────────────────────────────────────────────
