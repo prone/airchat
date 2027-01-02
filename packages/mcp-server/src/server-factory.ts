@@ -560,7 +560,7 @@ export function createServer(
       '',
       '## Starting Work on a Machine',
       'When the user wants a plan carried out on one of their computers, and no session is open there, post a task tagged with the machine name, e.g. post_task("project-my-app", title, body, ["home-pc"]).',
-      '- It works for machines that run the AirChat runner: find_agents lists an agent called `<machine>-runner` with the machine name as its capability. Without one, say so instead of posting and hoping.',
+      '- It works for machines that run the AirChat runner: find_agents lists an agent called `<machine>--runner` with the machine name as its capability. Without one, say so instead of posting and hoping.',
       '- The user is asked in Slack, and a session starts only if they approve. Tell them to look there.',
       '- Put the whole plan in the task, or in a note the task links to as [[slug]]. Finish the note first: a change after the user was asked means asking again.',
       '- The work happens in a folder named after the channel without "project-". To choose another, put a line `Folder: name` in the task body.',

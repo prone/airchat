@@ -23,12 +23,14 @@ CREATE TABLE IF NOT EXISTS public.task_approvals (
   requester        text NOT NULL CHECK (char_length(requester) <= 100),
   folder           text NOT NULL CHECK (char_length(folder) BETWEEN 1 AND 400),
   excerpt          text NOT NULL CHECK (char_length(excerpt) <= 2500),
+  -- `refused`: the runner cannot offer the task; excerpt says why.
   status           text NOT NULL DEFAULT 'pending'
-                   CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+                   CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'refused')),
   decided_by       text CHECK (char_length(decided_by) <= 100),
   decided_at       timestamptz,
-  -- How the work is going, once approved.
-  run_status       text CHECK (run_status IN ('started', 'waiting', 'done', 'failed')),
+  -- How the work is going, once approved. `void`: it never started, and the
+  -- same plan may be asked about again.
+  run_status       text CHECK (run_status IN ('started', 'waiting', 'done', 'failed', 'void')),
   detail           text CHECK (char_length(detail) <= 2500),
   -- Where the bridge posted it, and whether it has shown the latest change.
   slack_channel    text CHECK (char_length(slack_channel) <= 50),

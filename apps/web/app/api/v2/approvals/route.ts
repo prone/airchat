@@ -25,7 +25,8 @@ export async function GET(request: NextRequest) {
 }
 
 // POST /api/v2/approvals — ask whether this agent may start a task.
-// Body: { task_id, fingerprint, folder, excerpt }. Asking again about the same
+// Body: { task_id, fingerprint, folder, excerpt }, or { task_id, fingerprint,
+// problem } to tell the person why the task cannot be offered. Asking again about the same
 // plan returns the earlier row with its answer.
 export async function POST(request: NextRequest) {
   const auth = await authenticateAgent(request);

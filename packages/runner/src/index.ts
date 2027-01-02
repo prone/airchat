@@ -39,11 +39,11 @@ function logTo(file: string): void {
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const data = (raw: unknown): any => (raw as any)?.data ?? raw;
 
-function boardFor(client: AirChatRestClient): Board {
+function boardFor(client: AirChatRestClient, machineName: string): Board {
   let names = new Map<string, string>();
   let fetchedAt = -Infinity;
   return {
-    openTasks: async () => data(await client.listTasks({ forMe: true })).open_matching ?? [],
+    openTasks: async () => data(await client.listTasks({ status: 'open', capability: machineName, limit: 200 })).tasks ?? [],
     agentNames: async () => {
       if (Date.now() - fetchedAt > AGENT_NAMES_TTL_MS) {
         names = new Map((data(await client.listAgents()).agents ?? []).map((a: any) => [String(a.id), String(a.name).toLowerCase()]));
@@ -52,11 +52,12 @@ function boardFor(client: AirChatRestClient): Board {
       return names;
     },
     getTask: async (id) => {
-      const task = data(await client.getTask(id)).task ?? null;
-      if (!task || task.channels?.name) return task;
-      // One task is read without its channel's name; the lists have it.
-      const list = data(await client.listTasks({ status: 'open', limit: 200 })).tasks ?? [];
-      return { ...task, channels: list.find((t: any) => t.id === id)?.channels ?? null };
+      try {
+        return data(await client.getTask(id)).task ?? null;
+      } catch (e) {
+        if ((e as { status?: number }).status === 404) return null;
+        throw e;
+      }
     },
     readNote: async (channel, slug) => {
       try {
@@ -71,6 +72,7 @@ function boardFor(client: AirChatRestClient): Board {
     ask: async (taskId, plan) => data(await client.requestApproval({
       task_id: taskId, fingerprint: plan.fingerprint, folder: plan.folder, excerpt: plan.excerpt,
     })).approval,
+    cannotOffer: async (taskId, fingerprint, problem) => { await client.requestApproval({ task_id: taskId, fingerprint, problem }); },
     progress: async (id, status, detail) => { await client.updateApproval(id, { action: 'progress', run_status: status, detail }); },
     claim: async (id) => { await client.updateTask(id, 'claim'); },
     renew: async (id) => { await client.updateTask(id, 'renew'); },
@@ -90,22 +92,31 @@ async function main(): Promise<void> {
     console.error(`[runner] ${e instanceof Error ? e.message : e}`);
     process.exit(1);
   }
+  // Two hyphens: a session is named after its folder with single ones, so no
+  // folder called "runner" can become this agent and take its tasks.
+  const agentName = `${config.machineName}--runner`;
   const card = { harness: `runner@${config.machineName}`, capabilities: [config.machineName] };
   const client = new AirChatRestClient({
-    webUrl: config.webUrl, machineName: config.machineName, privateKeyHex, agentName: `${config.machineName}-runner`, card,
+    webUrl: config.webUrl, machineName: config.machineName, privateKeyHex, agentName, card,
   });
   const stamp = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
+  const sessions = new ClaudeSessions(findClaude(config.claude));
   const runner = new Runner(
-    config, boardFor(client), new ClaudeSessions(findClaude(config.claude)), join(homedir(), '.airchat', 'runner-state.json'), stamp,
+    config, boardFor(client, config.machineName), sessions, join(homedir(), '.airchat', 'runner-state.json'), stamp,
   );
   const backoff = new Backoff({ baseMs: config.pollMs, maxMs: 5 * 60_000 });
-  let cardSet = false;
+  let ready = false;
   let busy = false;
   const tick = async () => {
     if (busy || backoff.shouldSkip()) return;
     busy = true;
     try {
-      if (!cardSet) { await client.setCard(card); cardSet = true; }
+      if (!ready) {
+        // Found out now, and not after somebody has approved something.
+        await sessions.list().catch((e) => { throw new Error(`Claude Code does not run here; set AIRCHAT_RUNNER_CLAUDE to its path: ${e.message}`); });
+        await client.setCard(card);
+        ready = true;
+      }
       await runner.pass();
       const recovered = backoff.success();
       if (recovered) stamp(`[runner] recovered after ${recovered} failure(s)`);
@@ -114,7 +125,7 @@ async function main(): Promise<void> {
       if (changed) stamp(`[runner] pass failed (${describeFailure(e)}); next try in ${formatDelay(delayMs)} after ${attempts} failure(s)`);
     } finally { busy = false; }
   };
-  stamp(`[runner] ${config.machineName}-runner: tasks tagged "${config.machineName}" from ${config.from.join(', ')}, in ${config.root}, mode ${config.mode}`);
+  stamp(`[runner] ${agentName}: tasks tagged "${config.machineName}" from ${config.from.join(', ')}, in ${config.root}, mode ${config.mode}`);
   setInterval(() => { void tick(); }, config.pollMs);
   void tick();
 }

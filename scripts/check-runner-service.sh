@@ -27,9 +27,9 @@ AIRCHAT_RUNNER_ROOT=$HOME/runner projects
 EOF
 
 scripts/install-runner.sh
-for _ in $(seq 40); do grep -q 'ci-runner: tasks tagged' "$HOME/.airchat/runner.log" 2>/dev/null && break; sleep 0.5; done
+for _ in $(seq 40); do grep -q 'ci--runner: tasks tagged' "$HOME/.airchat/runner.log" 2>/dev/null && break; sleep 0.5; done
 cat "$HOME/.airchat/runner.log"
-grep -q 'ci-runner: tasks tagged' "$HOME/.airchat/runner.log"
+grep -q 'ci--runner: tasks tagged' "$HOME/.airchat/runner.log"
 pgrep -f packages/runner/dist/index.js > /dev/null
 
 scripts/install-runner.sh --remove

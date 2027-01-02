@@ -17,13 +17,16 @@ let sessions: ListedSession[];
 let started: any[];
 let calls: string[];
 let fail: Record<string, unknown>;
+/** The call reaches the server, but its answer does not come back. */
+let lost: string | null;
+let noteError: unknown;
 
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), 'airchat-runner-')));
   clock = Date.parse('2027-01-02T12:00:00Z');
   note = 'the plan';
   tasks = { [TASK]: { id: TASK, title: 'Build it', body: 'See [[build-plan]].', status: 'open', created_by: 'phone-id', capability_tags: ['pc'], channels: { name: 'project-reader' } } };
-  approvals = []; sessions = []; started = []; calls = []; fail = {};
+  approvals = []; sessions = []; started = []; calls = []; fail = {}; lost = null; noteError = null;
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -31,22 +34,29 @@ const call = (name: string, ...rest: string[]) => {
   if (fail[name]) throw fail[name];
   calls.push([name, ...rest].join(' '));
 };
+const answered = (name: string) => { if (lost === name) { lost = null; throw new Error('fetch failed'); } };
 const make = () => new Runner({ root, from: ['phone'], machineName: 'pc', mode: 'auto' }, {
   openTasks: async () => { call('openTasks'); return Object.values(tasks).filter((t) => t.status === 'open'); },
   agentNames: async () => new Map([['phone-id', 'phone'], ['other-id', 'other']]),
   getTask: async (id) => tasks[id] ?? null,
-  readNote: async () => note,
+  readNote: async () => { calls.push('readNote'); if (noteError) throw noteError; return note; },
   approvals: async () => approvals.map((a) => ({ ...a })),
   ask: async (taskId, plan) => {
     call('ask', taskId.slice(0, 8));
+    const old = approvals.find((x) => x.task_id === taskId && x.fingerprint === plan.fingerprint);
+    if (old) return old.run_status === 'void' ? Object.assign(old, { status: 'pending', run_status: null, decided_at: null }) : old;
     const a: Approval = { id: `approval-${approvals.length}`, task_id: taskId, fingerprint: plan.fingerprint, status: 'pending', run_status: null, decided_at: null };
     approvals.push(a);
     return a;
   },
+  cannotOffer: async (taskId, fingerprint, problem) => {
+    call('cannotOffer', problem);
+    approvals.push({ id: `approval-${approvals.length}`, task_id: taskId, fingerprint, status: 'refused', run_status: null, decided_at: null });
+  },
   progress: async (id, status, detail) => { call('progress', status, detail ?? ''); approvals.find((a) => a.id === id)!.run_status = status; },
-  claim: async (id) => { call('claim'); if (tasks[id].status !== 'open') throw httpError(409); tasks[id].status = 'claimed'; },
-  renew: async (id) => { call('renew'); if (tasks[id].status !== 'claimed') throw httpError(409); },
-  complete: async (id, result) => { call('complete', result); tasks[id].status = 'done'; },
+  claim: async (id) => { call('claim'); if (tasks[id].status !== 'open') throw httpError(409); tasks[id].status = 'claimed'; answered('claim'); },
+  renew: async (id) => { call('renew'); if (!tasks[id]) throw httpError(404); if (tasks[id].status !== 'claimed') throw httpError(409); },
+  complete: async (id, result) => { if (tasks[id]?.status !== 'claimed') throw httpError(409); call('complete', result); tasks[id].status = 'done'; },
 }, {
   list: async () => sessions,
   start: async (opts) => { call('start'); started.push(opts); sessions.push({ id: 'abc', name: opts.name, cwd: opts.folder, status: 'busy' }); },
@@ -110,8 +120,16 @@ describe('after an approval', () => {
     note = 'something else';
     await runner.pass();
     expect(started).toEqual([]);
-    expect(done('progress')[0]).toContain('failed The plan changed');
+    expect(done('progress')[0]).toContain('void The plan changed');
     expect(done('ask')).toHaveLength(2);
+    // Put back as it was, the first plan can be asked about and approved again.
+    note = 'the plan';
+    clock += 6 * 60_000;
+    await runner.pass();
+    expect(done('ask')).toHaveLength(3);
+    Object.assign(approvals[0], { status: 'approved', decided_at: new Date(clock).toISOString() });
+    await runner.pass();
+    expect(started).toHaveLength(1);
   });
   it('starts nothing for an old approval, a task that is gone, or a sender taken off the list', async () => {
     for (const change of [() => { answer('approved', clock - 25 * 3600_000); }, () => { tasks[TASK].status = 'cancelled'; }, () => { tasks[TASK].created_by = 'other-id'; }]) {
@@ -227,6 +245,65 @@ describe('after an approval', () => {
     expect(done('progress').at(-1)).toContain('Workspace not trusted');
     expect(tasks[TASK].status).toBe('done');
   });
+  it('goes on after the answer to its claim was lost', async () => {
+    const runner = make();
+    await runner.pass();
+    answer('approved');
+    lost = 'claim';
+    await expect(runner.pass()).rejects.toThrow('fetch failed');
+    expect(started).toEqual([]);
+    await make().pass(); // also after a restart
+    expect(started).toHaveLength(1);
+    expect(done('progress void')).toEqual([]);
+  });
+  it('hands in the result when the server had given the task back', async () => {
+    const runner = await approved();
+    writeFileSync(resultFile(), 'ok');
+    sessions[0].state = 'done';
+    tasks[TASK].status = 'open';
+    await runner.pass();
+    expect(done('complete')).toEqual(['complete ok']);
+  });
+  it('stops when the task is deleted', async () => {
+    const runner = await approved();
+    clock += 6 * 60_000;
+    delete tasks[TASK];
+    await runner.pass();
+    expect(done('stop')).toEqual(['stop abc']);
+    await runner.pass();
+  });
+  it('follows a session that was renamed', async () => {
+    const runner = await approved();
+    await runner.pass();
+    sessions[0].name = 'my own name';
+    for (let i = 0; i < 6; i++) await runner.pass();
+    expect(done('complete')).toEqual([]);
+  });
+  it('makes room after four hours of waiting, and not for a session that went on in between', async () => {
+    const runner = await approved();
+    sessions[0].state = 'done';
+    await runner.pass();
+    clock += 3 * 3600_000;
+    sessions[0].state = undefined;
+    await runner.pass();
+    sessions[0].state = 'done';
+    await runner.pass();
+    clock += 3 * 3600_000;
+    await runner.pass();
+    expect(done('complete')).toEqual([]);
+    clock += 3600_000;
+    await runner.pass();
+    expect(done('complete')[0]).toContain('ERROR: It waited 4 hours');
+    expect(done('stop')).toEqual([]);
+  });
+  it('sends no text a database refuses', async () => {
+    const runner = await approved();
+    writeFileSync(resultFile(), 'x'.repeat(1998) + '\u{1F600}\0' + 'y'.repeat(9000));
+    sessions[0].state = 'done';
+    await runner.pass();
+    for (const sent of [...done('complete'), ...done('progress')]) expect(sent.isWellFormed() && !sent.includes('\0')).toBe(true);
+    expect(done('progress done')).toHaveLength(1);
+  });
   it('runs one at a time', async () => {
     mkdirSync(join(root, 'second'));
     tasks.b = { ...tasks[TASK], id: 'bbbbbbbb-1', body: 'Folder: second' };
@@ -242,6 +319,40 @@ describe('after an approval', () => {
     await runner.pass();
     expect(started).toHaveLength(2);
   });
+});
+
+describe('a task that cannot be offered', () => {
+  it('is explained once, and does not hold up the others', async () => {
+    tasks = { bad: { ...tasks[TASK], id: 'bad', body: 'Folder: src/app' }, ...tasks };
+    const runner = make();
+    await runner.pass();
+    clock += 6 * 60_000;
+    await runner.pass();
+    await make().pass();
+    expect(done('cannotOffer')).toHaveLength(1);
+    expect(done('cannotOffer')[0]).toContain('cannot be used as a folder');
+    expect(done('ask')).toEqual(['ask 6e4763c9']);
+  });
+  it('is one whose note the server refuses, but not one it could not read just now', async () => {
+    const runner = make();
+    noteError = httpError(503);
+    await expect(runner.pass()).rejects.toThrow('503');
+    expect(done('cannotOffer')).toEqual([]);
+    noteError = httpError(400);
+    await runner.pass();
+    expect(done('cannotOffer')).toHaveLength(1);
+  });
+  it('is logged when the server refuses the question itself', async () => {
+    fail.ask = httpError(400);
+    await make().pass();
+    expect(approvals).toEqual([]);
+  });
+});
+
+it('does not read every note again on every pass', async () => {
+  const runner = make();
+  for (let i = 0; i < 10; i++) { await runner.pass(); clock += 20_000; }
+  expect(done('readNote')).toHaveLength(1);
 });
 
 describe('stateOf', () => {

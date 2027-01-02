@@ -43,6 +43,11 @@ export function readConfig(
   const machineName = get('MACHINE_NAME')?.toLowerCase();
   if (!webUrl || !machineName) throw new Error('Missing AIRCHAT_WEB_URL or MACHINE_NAME in ~/.airchat/config');
 
+  // Tasks name the machine as a capability tag, which has this form.
+  if (!/^[a-z0-9][a-z0-9-]{0,49}$/.test(machineName)) {
+    throw new Error('The runner needs a MACHINE_NAME of at most 50 lowercase letters, digits and hyphens, because tasks are tagged with it.');
+  }
+
   const from = (get('AIRCHAT_RUNNER_FROM') ?? '').split(',').map((s) => s.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
   if (from.length === 0) throw new Error('AIRCHAT_RUNNER_FROM is empty: list the agents whose tasks may be offered, separated by commas.');
 

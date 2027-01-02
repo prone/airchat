@@ -7,12 +7,12 @@ const row = (over: Partial<ApprovalRow> = {}): ApprovalRow => ({
 });
 const json = (value: unknown) => JSON.stringify(value);
 
-let posts: any[]; let updates: any[]; let changes: any[]; let rows: ApprovalRow[]; let fail: unknown;
-beforeEach(() => { posts = []; updates = []; changes = []; rows = []; fail = null; });
+let posts: any[]; let updates: any[]; let changes: any[]; let rows: ApprovalRow[]; let fail: unknown; let updateError: unknown; let clock: number; let logs: string[];
+beforeEach(() => { posts = []; updates = []; changes = []; rows = []; fail = null; updateError = null; clock = 0; logs = []; });
 const board = () => new ApprovalBoard(
   { listApprovals: async () => ({ approvals: rows }), updateApproval: async (id, change) => { if (fail) throw fail; changes.push({ id, ...change }); } },
-  { post: async (m) => { posts.push(m); return { channel: 'C1', ts: `${posts.length}.0` }; }, update: async (m) => { updates.push(m); } },
-  '#airchat-approvals',
+  { post: async (m) => { posts.push(m); return { channel: 'C1', ts: `${posts.length}.0` }; }, update: async (m) => { updates.push(m); if (updateError) throw updateError; } },
+  '#airchat-approvals', (line) => logs.push(line), () => clock,
 );
 
 describe('the question', () => {
@@ -59,6 +59,40 @@ describe('the board', () => {
     const b = board();
     await Promise.all([b.refresh(), b.refresh()]);
     expect(posts).toHaveLength(1);
+  });
+  it('posts a question again when its message was deleted in Slack', async () => {
+    updateError = Object.assign(new Error('x'), { data: { error: 'message_not_found' } });
+    rows = [row({ status: 'expired', slack_channel: 'C9', slack_ts: '5.0' })];
+    await board().refresh();
+    expect(posts).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ action: 'shown', slack_ts: '1.0' });
+  });
+  it('shows the others when one cannot be shown, and tries that one less and less', async () => {
+    updateError = Object.assign(new Error('x'), { data: { error: 'invalid_blocks' } });
+    rows = [row({ slack_channel: 'C9', slack_ts: '5.0' }), row({ id: 'a-2' })];
+    const b = board();
+    await b.refresh();
+    expect(changes.map((c) => c.id)).toEqual(['a-2']);
+    for (let i = 0; i < 10; i++) { clock += 5_000; await b.refresh(); }
+    expect(updates.length).toBeLessThan(5);
+    expect(logs).toHaveLength(1);
+  });
+  it('does not post twice when AirChat did not hear that it was shown', async () => {
+    rows = [row({ status: 'approved', run_status: 'done', detail: 'ok' })];
+    fail = new Error('fetch failed');
+    const b = board();
+    await b.refresh();
+    fail = null;
+    clock += 60_000;
+    await b.refresh();
+    expect(posts).toHaveLength(2); // the question and its one reply
+    expect(changes).toHaveLength(1);
+  });
+  it('explains a task that cannot be offered, with nothing to tap', () => {
+    const shown = json(questionMessage(row({ status: 'refused', folder: '-', excerpt: 'The linked note does not exist' })));
+    expect(shown).toContain('does not exist');
+    expect(shown).not.toContain('approval_start');
+    expect(shown).not.toContain('Folder:');
   });
   it('records an answer, and explains one that did not count', async () => {
     expect(await board().answer('a-1', 'approved', 'U2')).toBeNull();

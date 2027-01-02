@@ -47,9 +47,22 @@ beforeEach(() => {
 describe('asking', () => {
   it('takes title and requester from the task, not from the runner', async () => {
     expect((await ask()).status).toBe(200);
-    expect(writes[0].upsert).toMatchObject({ title: 'Real title', requester: 'phone', requested_by: 'r-1' });
-    expect(writes[0].upsert).not.toHaveProperty('status');
-    expect(writes[0].options).toMatchObject({ ignoreDuplicates: true });
+    const { upsert, options } = writes.find((w) => w.upsert);
+    expect(upsert).toMatchObject({ title: 'Real title', requester: 'phone', requested_by: 'r-1' });
+    expect(upsert).not.toHaveProperty('status');
+    expect(options).toMatchObject({ ignoreDuplicates: true });
+  });
+  it('reopens only an approval that came to nothing, and only once that was shown', async () => {
+    await ask();
+    expect(writes[0]).toMatchObject({
+      update: { status: 'pending', run_status: null, decided_by: null, slack_ts: null },
+      filters: { requested_by: 'r-1', fingerprint: 'a'.repeat(64), run_status: 'void', needs_notice: false },
+    });
+  });
+  it('can say why a task is not offered, which nobody can approve', async () => {
+    expect((await list.POST(req({ task_id: ID, fingerprint: 'b'.repeat(64), problem: 'No such note' }))).status).toBe(200);
+    expect(writes.find((w) => w.upsert).upsert).toMatchObject({ status: 'refused', excerpt: 'No such note' });
+    expect((await list.POST(req({ task_id: ID, fingerprint: 'b'.repeat(64), problem: '' }))).status).toBe(400);
   });
   it('is refused for a task that is not open, not tagged or for another machine', async () => {
     state.task.status = 'claimed';

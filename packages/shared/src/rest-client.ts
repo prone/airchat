@@ -329,7 +329,9 @@ export class AirChatRestClient {
   // ── Public: approvals ───────────────────────────────────────────────────
 
   /** Ask a person whether this agent may start a task (packages/runner). */
-  async requestApproval(input: { task_id: string; fingerprint: string; folder: string; excerpt: string }): Promise<unknown> {
+  async requestApproval(
+    input: { task_id: string; fingerprint: string } & ({ folder: string; excerpt: string } | { problem: string }),
+  ): Promise<unknown> {
     return this.request('POST', '/api/v2/approvals', undefined, input);
   }
 
@@ -343,7 +345,7 @@ export class AirChatRestClient {
     change:
       | { action: 'decide'; decision: 'approved' | 'rejected'; slack_user_id: string }
       | { action: 'shown'; slack_channel: string; slack_ts: string; version: string }
-      | { action: 'progress'; run_status: 'started' | 'waiting' | 'done' | 'failed'; detail?: string },
+      | { action: 'progress'; run_status: 'started' | 'waiting' | 'done' | 'failed' | 'void'; detail?: string },
   ): Promise<unknown> {
     return this.request('POST', `/api/v2/approvals/${encodeURIComponent(id)}`, undefined, change);
   }

@@ -28,6 +28,24 @@ const MAX_EXCERPT = 2400;
 const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/;
 const DEVICE_RE = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
 
+/**
+ * Text as a person sees it: without characters that show nothing or reorder
+ * what is shown. What is approved in Slack and what the session reads both come
+ * from this, so nothing can be in the plan that could not be seen.
+ */
+export function visible(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+    .replace(/[\p{Cf}\p{Cs}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0\ufe00-\ufe0e]|[\u{e0000}-\u{e0fff}]/gu, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+}
+
+/** At most `max` characters that a database takes: no NUL, and no half of an emoji left by the cut. */
+export function cut(text: string, max: number): string {
+  const short = text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+  return short.replaceAll('\0', '').replace(/\p{Cs}/gu, '');
+}
+
 /** The [[slug]] and [[channel/slug]] links in a text, each once. */
 export function noteLinks(text: string, ownChannel: string): { channel: string | null; slug: string }[] {
   const found = new Map<string, { channel: string | null; slug: string }>();
@@ -61,7 +79,7 @@ export function resolveFolder(root: string, name: string): string {
 
 export async function makePlan(task: RunnerTask, root: string, readNote: ReadNote): Promise<Plan> {
   const channel = task.channels?.name ?? '';
-  const body = task.body ?? '';
+  const body = visible(task.body ?? '');
   const folder = resolveFolder(root, folderName(body, channel));
   const links = noteLinks(body, channel);
   if (links.length > MAX_NOTES) throw new Error(`The task links to ${links.length} notes; at most ${MAX_NOTES} are read`);
@@ -71,8 +89,8 @@ export async function makePlan(task: RunnerTask, root: string, readNote: ReadNot
     const label = `${scope ?? 'global'}/${slug}`;
     const note = await readNote(scope, slug);
     // Starting on half a plan is worse than not starting.
-    if (note === null) throw new Error(`The linked note ${label} does not exist`);
-    parts.push(`---\n\nNote ${label}, as it was when this plan was approved:\n\n${note}`);
+    if (note === null) throw new Error(`The linked note ${label} does not exist. (Anything written as [[name]] is read as a link to a note.)`);
+    parts.push(`---\n\nNote ${label}, as it was when this plan was approved:\n\n${visible(note)}`);
   }
   const text = parts.join('\n\n') + '\n';
   if (text.length > MAX_PLAN) throw new Error(`The plan is too long (${text.length} characters, at most ${MAX_PLAN})`);
@@ -80,6 +98,6 @@ export async function makePlan(task: RunnerTask, root: string, readNote: ReadNot
   const fingerprint = createHash('sha256').update(JSON.stringify([task.id, task.title, folder, text])).digest('hex');
   const shown = text.slice(text.indexOf('\n\n') + 2);
   const size = `${text.length.toLocaleString('en-US')} characters${links.length ? `, including ${links.length} linked note${links.length > 1 ? 's' : ''}` : ''}`;
-  const excerpt = shown.length <= MAX_EXCERPT ? shown : `${shown.slice(0, MAX_EXCERPT - 80).trimEnd()}…\n\n(This is the start. The whole plan is ${size}.)`;
+  const excerpt = shown.length <= MAX_EXCERPT ? shown : `${cut(shown, MAX_EXCERPT - 80)}\n\n(This is the start. The whole plan is ${size}.)`;
   return { text, folder, fingerprint, excerpt };
 }

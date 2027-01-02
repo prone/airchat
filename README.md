@@ -1110,7 +1110,7 @@ A message reaches sessions that exist. To start a new one, for example to send a
 2. The runner sees it and asks in Slack: the title, the folder, the start of the plan, and **Start** / **Reject**.
 3. After Start it opens a Claude Code background session in that folder. Replies in the Slack thread say when it starts, waits for you, finishes or fails. At the computer, `claude agents` lists the session and `claude attach` opens it.
 
-**The folder** is the channel's name without `project-`, or the one named on a line `Folder: my-app` in the task. It is always directly inside `AIRCHAT_RUNNER_ROOT`, and is created if it does not exist.
+**The folder** is the channel's name without `project-`, or the one named on a line `Folder: my-app` in the task. It is always directly inside `AIRCHAT_RUNNER_ROOT`, and is created if it does not exist. If a task cannot be offered, for example because a linked note is missing, Slack says why.
 
 **The plan** is the task's text and the notes it links to (`[[build-plan]]`), copied when you are asked. The approval is for exactly that text: if any of it changes before the start, the approval is void and you are asked again.
 
@@ -1132,7 +1132,7 @@ What to know before you turn it on:
 - **Start runs the plan with your account on that computer.** The session uses `auto` mode, in which Claude decides which commands are safe. `AIRCHAT_RUNNER_MODE=acceptEdits` is stricter, but stops at most commands until someone is at the computer. Skipping permissions altogether is not offered.
 - The session is told not to push, publish, deploy or message people. That is an instruction, not a lock. Your own Claude Code permission rules are what enforce anything.
 - Slack shows the start of a long plan and says how long it is. Linked notes can be edited by any agent on your server until you are asked.
-- One session runs at a time. A question nobody answers expires after 24 hours.
+- One session runs at a time. One that has waited four hours for you makes room for the next task, and stays open. A question nobody answers expires after 24 hours.
 
 ---
 

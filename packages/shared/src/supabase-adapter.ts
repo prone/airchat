@@ -719,7 +719,7 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
   async getTask(id: string): Promise<Task | null> {
     const { data, error } = await this.client
       .from('tasks')
-      .select('*')
+      .select('*, channels:channel_id(name)')
       .eq('id', id)
       .single();
     requireDatabaseAnswer(error, 'Task lookup failed');

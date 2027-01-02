@@ -15,7 +15,8 @@ import { requireDatabaseAnswer } from '@airchat/shared';
 import { getSupabaseClient } from '@/lib/api-v2-auth';
 
 export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
-export const RUN_STATUSES = ['started', 'waiting', 'done', 'failed'] as const;
+/** `void`: an approved task that was not started; the same plan may be asked about again. */
+export const RUN_STATUSES = ['started', 'waiting', 'done', 'failed', 'void'] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 const MAX_FOLDER = 400;
 const MAX_TEXT = 2500;
@@ -36,15 +37,22 @@ export function isBridge(auth: Pick<AgentContext, 'trustedSource'>): boolean {
   return auth.trustedSource === 'slack';
 }
 
-export interface ApprovalRequest { taskId: string; fingerprint: string; folder: string; excerpt: string }
+export interface ApprovalRequest {
+  taskId: string; fingerprint: string; folder: string; excerpt: string;
+  /** The runner cannot offer the task, and `excerpt` says why: shown, with nothing to answer. */
+  refused: boolean;
+}
 
 export function checkRequest(body: Record<string, unknown>, uuid: RegExp): Checked<ApprovalRequest> {
-  const { task_id: taskId, fingerprint, folder, excerpt } = body;
+  const { task_id: taskId, fingerprint, problem } = body;
+  const refused = problem !== undefined;
+  const folder = refused ? '-' : body.folder;
+  const excerpt = refused ? problem : body.excerpt;
   if (typeof taskId !== 'string' || !uuid.test(taskId)) return { ok: false, error: 'Valid task_id required' };
   if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint)) return { ok: false, error: 'fingerprint must be a SHA-256 in hex' };
   if (!text(folder, MAX_FOLDER) || /[\u0000-\u001f\u007f]/.test(folder)) return { ok: false, error: `folder is required, on one line, at most ${MAX_FOLDER} characters` };
-  if (!text(excerpt, MAX_TEXT)) return { ok: false, error: `excerpt is required, at most ${MAX_TEXT} characters` };
-  return { ok: true, input: { taskId, fingerprint, folder, excerpt } };
+  if (!text(excerpt, MAX_TEXT)) return { ok: false, error: `${refused ? 'problem' : 'excerpt'} is required, at most ${MAX_TEXT} characters` };
+  return { ok: true, input: { taskId, fingerprint, folder, excerpt, refused } };
 }
 
 export type ApprovalChange =
@@ -93,6 +101,16 @@ async function agentName(id: string): Promise<string> {
 
 /** Ask about a task, or find the answer already given for this same plan. */
 export async function requestApproval(auth: AgentContext, task: Task, channel: string, input: ApprovalRequest) {
+  const now = nowIso();
+  const expires = new Date(Date.now() + APPROVAL_TTL_MS).toISOString();
+  // An approval that led to nothing is asked about again, in a new message.
+  // Not before the bridge has said that the first one came to nothing.
+  const { error: reopenError } = await table().update({
+    status: 'pending', run_status: null, detail: null, decided_by: null, decided_at: null, slack_channel: null, slack_ts: null,
+    needs_notice: true, created_at: now, updated_at: now, expires_at: expires,
+  }).eq('task_id', task.id).eq('requested_by', auth.agentId).eq('fingerprint', input.fingerprint)
+    .eq('run_status', 'void').eq('needs_notice', false);
+  if (reopenError) throw new Error(`Failed to reopen approval request: ${reopenError.message}`);
   const { error } = await table().upsert({
     task_id: task.id,
     requested_by: auth.agentId,
@@ -102,7 +120,8 @@ export async function requestApproval(auth: AgentContext, task: Task, channel: s
     requester: await agentName(task.created_by),
     folder: input.folder,
     excerpt: input.excerpt,
-    expires_at: new Date(Date.now() + APPROVAL_TTL_MS).toISOString(),
+    ...(input.refused ? { status: 'refused' } : {}),
+    expires_at: expires,
   }, { onConflict: 'task_id,requested_by,fingerprint', ignoreDuplicates: true });
   if (error) throw new Error(`Failed to store approval request: ${error.message}`);
   const { data, error: readError } = await table().select(COLUMNS)
@@ -154,7 +173,7 @@ export async function changeApproval(auth: AgentContext, id: string, change: App
         return table().update({ run_status: change.runStatus, detail: change.detail, needs_notice: true, updated_at: now })
           .eq('id', id).eq('requested_by', auth.agentId).eq('status', 'approved')
           // A finished run stays finished.
-          .or('run_status.is.null,run_status.in.(started,waiting)');
+          .or(change.runStatus === 'void' ? 'run_status.is.null' : 'run_status.is.null,run_status.in.(started,waiting)');
     }
   };
   const { data, error } = await query().select(COLUMNS).maybeSingle();
