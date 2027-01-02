@@ -211,21 +211,24 @@ async function onChange(isNew, mail = true) {
   // Asked again after every wait until the subagent is done.
   if (settings.tier !== 'act' && subagentsBusy(sessionId)) return;
 
+  // Asking is an extra: when it fails, senders on the list still wake the
+  // session, and the question is tried again after the next wait.
+  let failed = false;
+  const attempt = async (what) => { try { return await what(); } catch { failed = true; return null; } };
   const askedBefore = asked.size;
-  const answers = await slackAnswers();
+  const answers = await attempt(slackAnswers);
   if (answers) {
-    const yes = answers.requests.find((r) => r.status === 'once');
-    if (yes && !unfit) await wakeAfterYes(yes);
+    for (const yes of answers.requests.filter((r) => r.status === 'once')) if (!unfit) await attempt(() => wakeAfterYes(yes));
     // A woken turn that reached for other tools: may it have them?
     const woken = readWoken(sessionId);
-    if (woken?.tier === 'reply' && Array.isArray(woken.mentions) && woken.mentions.length) {
+    if (woken?.tier === 'reply' && Array.isArray(woken.mentions) && woken.mentions.length === 1) {
       const tools = toolsToAskFor(refusedTools(sessionId, woken.at));
-      if (tools.length) for (const id of woken.mentions.slice(0, 3)) await askUser({ kind: 'work', mention_id: id, tools });
+      if (tools.length) await attempt(() => askUser({ kind: 'work', mention_id: woken.mentions[0], tools }));
     }
   }
   // While a question is open, the answer is looked for after every wait. One
   // asked just now is not in `answers` yet.
-  const open = () => asked.size > askedBefore || (answers?.requests.length ?? 0) > 0;
+  const open = () => failed || asked.size > askedBefore || (answers?.requests.length ?? 0) > 0;
   const settled = () => { held = open(); waitSeconds = held ? HELD_WAIT_SECONDS : WAIT_SECONDS; };
   if (!mail) return settled();
 
@@ -264,16 +267,21 @@ async function onChange(isNew, mail = true) {
       if (open || asked.has(`sender:${m.mention_id}`)) { waiting.push(m); continue; }
       // No point in a yes that this session could do nothing with.
       unfit ||= setupProblem() !== null;
-      if (!unfit && await askUser({ kind: 'sender', mention_id: m.mention_id })) waiting.push(m);
+      if (!unfit && await attempt(() => askUser({ kind: 'sender', mention_id: m.mention_id }))) waiting.push(m);
     }
     if (waiting.length) await skip('asked', 'sender not allowed yet; the user is asked', waiting);
     const rest = strangers.filter((m) => !waiting.includes(m));
-    if (rest.length) await skip('sender', 'sender not allowed', rest);
+    // Not while asking fails: the next try may still reach the user.
+    if (rest.length && !failed) await skip('sender', 'sender not allowed', rest);
   }
   const paused = allowed.filter((m) => senderPaused(wakeState.wakes, m, wakeState.userAt, now));
   if (paused.length) await skip('pause', 'sender paused until the user types', paused);
 
-  const candidates = allowed.filter((m) => !paused.includes(m)).filter((m) => claimMention(m.mention_id, sessionId));
+  const ready = allowed.filter((m) => !paused.includes(m));
+  // One message a turn when the user can be asked for more, so that what a turn
+  // was refused belongs to one message. The next one wakes it after this turn.
+  const first = settings.asks ? ready.find((m) => claimMention(m.mention_id, sessionId)) : null;
+  const candidates = settings.asks ? (first ? [first] : []) : ready.filter((m) => claimMention(m.mention_id, sessionId));
   if (!candidates.length) return settled();
 
   const senders = [...new Set(candidates.map((m) => String(m.from).toLowerCase()))];
@@ -284,31 +292,38 @@ async function onChange(isNew, mail = true) {
     const problem = setupProblem();
     if (problem) return skip('setup', problem, candidates);
   }
-  const failed = startTurn(candidates, settings.tier);
-  if (failed) return skip('setup', failed, candidates);
+  const notStarted = startTurn(candidates, settings.tier);
+  if (notStarted) return skip('setup', notStarted, candidates);
 }
 
 /**
  * The user said yes in Slack. The yes is used up first, so that it cannot
- * start two turns; the turn gets the text that was shown there. Returns only
- * when it could not be used.
+ * start two turns, and handed back when the turn cannot start after all; the
+ * turn gets the text that was shown there. Returns only when nothing started.
  */
 async function wakeAfterYes(request) {
   const work = request.kind === 'work';
   // The next turn needs the gate as well, so a yes does not replace it.
   const problem = setupProblem();
   if (problem) { unfit = true; return audit({ event: 'wake-skipped', reason: problem, session: sessionId, agent: client.agentName }); }
-  const res = await client.post(`/api/v2/wake-requests/${encodeURIComponent(request.id)}`, { action: 'use' });
+  // The same name can belong to sessions in different folders. The work is for
+  // the one that was woken by this message and asked, and no other.
+  if (!stillMine()) process.exit(0);
+  if (turnRunning(sessionId, hookInput.transcript_path) || !claimMention(request.mention_id, sessionId)) return;
+  const path = `/api/v2/wake-requests/${encodeURIComponent(request.id)}`;
+  const res = await client.post(path, { action: 'use' });
   // Another session of this agent was first, or it is too late.
   if (res.status === 409) return;
   if (!res.ok) throw new Error(`wake-requests: HTTP ${res.status}`);
   const used = unwrap(await readJsonBody(res))?.request;
   if (used?.id !== request.id || !used.sender?.name) return;
-  const problemNow = startTurn([{
+  const problemNow = !stillMine() ? 'replaced by another waiter' : startTurn([{
     mention_id: used.mention_id, channel: 'direct-messages', from: used.sender.name, source: used.source,
     content: used.content + (used.cut ? '\n(The message goes on, but the user was shown only this part.)' : ''),
   }], work ? 'act' : 'reply', work);
-  if (problemNow) audit({ event: 'wake-skipped', reason: problemNow, session: sessionId, agent: client.agentName });
+  audit({ event: 'wake-skipped', reason: problemNow ?? 'a turn had begun', session: sessionId, agent: client.agentName });
+  const back = await client.post(path, { action: 'return' });
+  if (!back.ok) audit({ event: 'yes-lost', session: sessionId, agent: client.agentName });
 }
 
 /**

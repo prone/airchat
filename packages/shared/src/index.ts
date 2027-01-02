@@ -6,6 +6,7 @@ export * from './demo-fleet.js';
 export * from './tasks.js';
 export * from './constants.js';
 export * from './message-source.js';
+export { visible } from './visible-text.js';
 export * from './format.js';
 export * from './notes.js';
 export * from './digest.js';

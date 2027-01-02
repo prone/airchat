@@ -50,6 +50,14 @@ function outcome(row: WakeRow): string {
 const button = (action: string, label: string, id: string, style?: 'primary' | 'danger') =>
   ({ type: 'button', action_id: action, text: plain(label, 75), value: id, ...(style ? { style } : {}) });
 
+/** The text in two sections (one holds 3,000 characters), not cut through an emoji. */
+function sections(text: string): unknown[] {
+  const at = /[\ud800-\udbff]/.test(text[2499] ?? '') ? 2499 : 2500;
+  // `expand`: shown in full, not folded behind "see more" above the buttons.
+  return [text.slice(0, at), text.slice(at)].filter((part, i) => i === 0 || part)
+    .map((part) => ({ type: 'section', expand: true, text: plain(part, 3000) }));
+}
+
 export function wakeMessage(row: WakeRow): { text: string; blocks: unknown[] } {
   const work = row.kind === 'work';
   const machine = row.machine?.machine_name ?? 'this computer';
@@ -66,9 +74,7 @@ export function wakeMessage(row: WakeRow): { text: string; blocks: unknown[] } {
         plain(`From: ${sender}${row.source ? ` (a person, via ${row.source})` : ''}`, 2000),
         ...(work ? [plain(`It needs: ${row.tools ?? 'its normal tools'}`, 2000)] : []),
       ] },
-      // Two sections: one holds 3,000 characters, the server sends up to 5,000.
-      { type: 'section', text: plain(row.content, 2500) },
-      ...(row.content.length > 2500 ? [{ type: 'section', text: plain(row.content.slice(2500), 2500) }] : []),
+      ...sections(row.content),
       ...(row.cut ? [{ type: 'context', elements: [mrkdwn(':scissors: The message is longer. The session gets only the part shown here.')] }] : []),
       ...(open ? [
         { type: 'context', elements: [plain(work

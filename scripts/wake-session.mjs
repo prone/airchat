@@ -323,10 +323,8 @@ export function wokenSummary(sessionId, woken) {
   const senders = new Set(Array.isArray(woken?.senders) ? woken.senders.map(String) : []);
   const refused = new Set();
   let wakes = 0;
-  let worked = 0;
   try {
     for (const entry of auditEntries(sessionId)) {
-      if (entry.event === 'wake' && entry.tier === 'act' && entry.once && Date.parse(entry.at) >= since) worked += 1;
       if (entry.event === 'wake') {
         wakes += 1;
         for (const s of Array.isArray(entry.senders) ? entry.senders : []) senders.add(String(s));
@@ -339,6 +337,6 @@ export function wokenSummary(sessionId, woken) {
   return 'AirChat: while the user was away, a direct message from ' + who + ' started a turn in this session'
     + (wakes > 1 ? ` (${wakes} times in all)` : '')
     + (refused.size ? `. Tools it asked for and was refused: ${[...refused].join(', ')}` : '')
-    + (worked ? '. After a yes in Slack it worked with its normal tools' : '')
+    + (woken?.worked || woken?.once ? '. After a yes in Slack it worked with its normal tools' : '')
     + '. The restriction on tools has ended now that the user is back. Mention this to the user in one line.';
 }

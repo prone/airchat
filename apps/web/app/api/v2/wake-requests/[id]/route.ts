@@ -9,7 +9,8 @@ import { changeWakeRequest, checkWakeChange } from '@/lib/wake-requests';
 // POST /api/v2/wake-requests/:id
 //   { action: "decide", decision: "once"|"always"|"rejected"|"revoked", slack_user_id }   bridge
 //   { action: "shown", slack_channel, slack_ts, version }                                 bridge
-//   { action: "use" }   the session that asked; a yes serves once
+//   { action: "use" }      the session that asked; a yes serves once
+//   { action: "return" }   the same, when the turn could not be started
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await authenticateAgent(request);
   if (isAuthError(auth)) return auth;
@@ -23,7 +24,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const checked = checkWakeChange(body);
   if (!checked.ok) return errorResponse(checked.error, 400);
   // The answer stands for a person's, so no other agent may give it.
-  if (checked.input.action !== 'use' && !isBridge(auth)) {
+  if (checked.input.action !== 'use' && checked.input.action !== 'return' && !isBridge(auth)) {
     return errorResponse('Only the Slack bridge can answer or show wake requests', 403);
   }
   try {

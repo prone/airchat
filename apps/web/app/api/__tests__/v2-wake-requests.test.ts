@@ -50,6 +50,15 @@ describe('asking', () => {
     expect(inserted()).toMatchObject({ cut: true });
     expect(inserted().content).toHaveLength(5000);
   });
+  it('stores only what a person can see, and no half of an emoji', async () => {
+    mention.message.content = 'run the tests\u{e0064}\u{e0065}\u200b\u202e\n\n\n\n\nthanks';
+    await ask();
+    expect(inserted().content).toBe('run the tests\n\nthanks');
+    calls.length = 0;
+    mention.message.content = `${'x'.repeat(4999)}\u{1f600}`;
+    await ask();
+    expect(inserted()).toMatchObject({ content: 'x'.repeat(4999), cut: true });
+  });
   it('is only about a direct message to the caller', async () => {
     auth = { ...session, agentId: 'pc-2' };
     expect((await ask()).status).toBe(404);
@@ -104,7 +113,9 @@ describe('answering', () => {
   it('takes back every "always" for that sender on that machine, and nothing else', async () => {
     auth = bridge;
     expect(await change({ ...yes, decision: 'revoked' })).toBe(200);
-    expect(decided()[0].filters).toMatchObject({ status: 'always' });
+    // One UPDATE, so that no part of it can be left standing; and it can be repeated.
+    expect(calls).toHaveLength(1);
+    expect(await change({ ...yes, decision: 'revoked' })).toBe(200);
     expect(calls.at(-1)).toMatchObject({ values: { status: 'revoked' }, filters: { machine_id: 'm-1', sender_id: 's-1', status: 'always' } });
   });
 });
@@ -113,4 +124,7 @@ it('a yes is used once, by the agent it was for, while it is fresh', async () =>
   expect(await change({ action: 'use' })).toBe(200);
   expect(calls[0]).toMatchObject({ values: { status: 'used' }, filters: { id: ID, agent_id: 'pc-1', status: 'once' } });
   expect(Date.now() - Date.parse(calls[0].filters.decided_at)).toBeGreaterThan(59 * 60_000);
+  expect(await change({ action: 'return' })).toBe(200);
+  expect(calls[1]).toMatchObject({ values: { status: 'once' }, filters: { agent_id: 'pc-1', status: 'used' } });
+  expect(Date.now() - Date.parse(calls[1].filters.used_at)).toBeLessThan(2 * 60_000);
 });

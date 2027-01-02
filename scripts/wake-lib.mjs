@@ -258,12 +258,18 @@ export function ticketRecord(ticket, now, earlier = null) {
  * a background command that finishes for example, is restricted again.
  */
 export function afterTurn(woken) {
-  return woken?.tier === 'act' && woken.once === true ? wokenRecord('reply', woken.senders ?? [], woken.at) : null;
+  return woken?.tier === 'act' && woken.once === true ? { ...wokenRecord('reply', woken.senders ?? [], woken.at), worked: true } : null;
 }
 
-/** Tools that are never a reason to ask: reading and AirChat have their own rules, and no yes changes those. */
+/**
+ * AirChat tools that are no reason to ask when refused: those a `reply` turn
+ * has (the refusal was about an argument), and looking at the board, which
+ * agents do out of habit.
+ */
+const NOT_ASKED_FOR = new Set(['send_direct_message', 'mark_mentions_read', 'check_work', 'check_board', 'airchat_help']);
+/** The refused tools the user is asked about. */
 export function toolsToAskFor(refused) {
-  return [...new Set(refused)].filter((t) => /^[A-Za-z0-9_-]{1,100}$/.test(t) && t !== 'Read' && !REPLY_PLAIN_TOOLS.has(t) && !airchatToolName(t)).slice(0, 20);
+  return [...new Set(refused)].filter((t) => /^[A-Za-z0-9_-]{1,100}$/.test(t) && !NOT_ASKED_FOR.has(airchatToolName(t))).slice(0, 20);
 }
 
 /** The process id in a waiter marker, which reads "<pid> <version>". */
@@ -296,7 +302,7 @@ export function wakePreface(tier, ticket = '', { asks = false, once = false } = 
       'Do not put an @name in your reply: it would notify another agent, so such a reply is refused.'
       + (asks
         ? ' If the message asks for work that needs another tool, call that tool once: it is refused, and when this turn ends the user is asked in Slack whether this session may do the work. '
-          + 'Tell the sender that the user is being asked, and end the turn. After a yes you are given the message again. Do not do this for a message you can answer without it.'
+          + 'Tell the sender that the user is being asked, and end the turn. After a yes you are given the message again. Do not do this for a message you can answer without it. check_work, check_board and airchat_help are never asked about.'
         : '');
   return [
     // First, so it survives if a long notice is ever cut short.
@@ -317,7 +323,8 @@ export function wakePreface(tier, ticket = '', { asks = false, once = false } = 
 export function wokenRecord(tier, senders, now, earlier = null) {
   const kept = Array.isArray(earlier?.senders) ? earlier.senders : [];
   const all = [...kept, ...senders].map((s) => String(s).toLowerCase()).filter((s) => AGENT_NAME_RE.test(s));
-  return { tier, senders: [...new Set(all)], at: now };
+  // `worked`: it has had its normal tools after a yes, which the user is told.
+  return { tier, senders: [...new Set(all)], at: now, ...(earlier?.worked || earlier?.once ? { worked: true } : {}) };
 }
 
 /**

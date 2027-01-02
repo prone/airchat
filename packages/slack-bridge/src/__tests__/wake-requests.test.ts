@@ -25,5 +25,9 @@ describe('wake questions', () => {
     expect(shown.every((t) => t.type === 'plain_text' && t.text.length <= 3000)).toBe(true);
     expect(shown.map((t) => t.text).join('')).toBe(content);
     expect(JSON.stringify(blocks)).toContain('only the part shown');
+    expect(blocks.filter((b) => b.type === 'section' && b.text).every((b) => b.expand)).toBe(true);
+    const emoji = `${'x'.repeat(2499)}\u{1f600}end`;
+    const parts = (wakeMessage(row({ content: emoji })).blocks as any[]).filter((b) => b.text && b.type === 'section').map((b) => b.text.text);
+    expect(parts.join('')).toBe(emoji);
   });
 });

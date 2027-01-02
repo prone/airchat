@@ -13,7 +13,7 @@
  * text, so what runs is what was agreed to.
  */
 import type { AgentContext } from '@airchat/shared';
-import { DIRECT_MESSAGES_CHANNEL, trustedMessageSource } from '@airchat/shared';
+import { DIRECT_MESSAGES_CHANNEL, trustedMessageSource, visible } from '@airchat/shared';
 import { getSupabaseClient } from '@/lib/api-v2-auth';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -42,7 +42,7 @@ export interface WakeAsk { kind: 'sender' | 'work'; mentionId: string; tools: st
 export type WakeChange =
   | { action: 'decide'; decision: Decision; slackUserId: string }
   | { action: 'shown'; channel: string; ts: string; version: string }
-  | { action: 'use' };
+  | { action: 'use' | 'return' };
 
 export function checkAsk(body: Record<string, unknown>, uuid: RegExp): Checked<WakeAsk> {
   const { kind, mention_id: mentionId, tools } = body;
@@ -71,9 +71,10 @@ export function checkWakeChange(body: Record<string, unknown>): Checked<WakeChan
       return { ok: true, input: { action: 'shown', channel, ts, version } };
     }
     case 'use':
-      return { ok: true, input: { action: 'use' } };
+    case 'return':
+      return { ok: true, input: { action: body.action } };
     default:
-      return { ok: false, error: 'Invalid action; expected decide, shown or use' };
+      return { ok: false, error: 'Invalid action; expected decide, shown, use or return' };
   }
 }
 
@@ -130,11 +131,14 @@ export async function askWake(auth: AgentContext, ask: WakeAsk): Promise<AskResu
   check(countError, 'Failed to count wake requests');
   if ((count ?? 0) >= MAX_OPEN) return { state: 'full' };
 
-  const text = row.message.content;
+  // Only what a person can see, or a message could carry orders past them.
+  // Long runs of empty lines would push the rest out of sight.
+  const text = visible(row.message.content).replace(/\n\s*\n\s*\n/g, '\n\n');
   const { error: insertError } = await table().insert({
     kind: ask.kind, agent_id: auth.agentId, machine_id: auth.machineId, message_id: row.message.id, mention_id: ask.mentionId,
     sender_id: row.mentioning_agent_id, source: trustedMessageSource(row.message.metadata, row.channel.name),
-    content: text.slice(0, MAX_SHOWN), cut: text.length > MAX_SHOWN, tools: ask.tools,
+    // Not half of an emoji, which the database would refuse.
+    content: text.slice(0, MAX_SHOWN).replace(/[\ud800-\udbff]$/, ''), cut: text.length > MAX_SHOWN, tools: ask.tools,
     expires_at: new Date(Date.now() + OPEN_MS).toISOString(),
   });
   // 23505: asked already, by this session or another one at the same moment.
@@ -163,8 +167,27 @@ export async function wakeNotices() {
   return data ?? [];
 }
 
+/**
+ * Take "always" back. A permission is for a sender and a machine, whichever
+ * question gave it, so every row that holds it goes in one UPDATE: part of it
+ * left standing would still wake sessions. Can be repeated.
+ */
+async function revoke(id: string, slackUserId: string) {
+  const { data: row, error } = await table().select('machine_id, sender_id').eq('id', id).in('status', ['always', 'revoked']).maybeSingle();
+  check(error, 'Failed to read wake request');
+  if (!row) return null;
+  const now = ago(0);
+  const { error: updateError } = await table().update({ status: 'revoked', decided_by: slackUserId, decided_at: now, needs_notice: true, updated_at: now })
+    .eq('kind', 'sender').eq('machine_id', row.machine_id).eq('sender_id', row.sender_id).eq('status', 'always');
+  check(updateError, 'Failed to take the permission back');
+  const { data, error: readError } = await table().select(COLUMNS).eq('id', id).maybeSingle();
+  check(readError, 'Failed to read wake request');
+  return data;
+}
+
 /** Each change is one guarded UPDATE; null when the guard did not hold. */
 export async function changeWakeRequest(auth: AgentContext, id: string, change: WakeChange) {
+  if (change.action === 'decide' && change.decision === 'revoked') return revoke(id, change.slackUserId);
   const now = ago(0);
   const query = () => {
     switch (change.action) {
@@ -172,8 +195,6 @@ export async function changeWakeRequest(auth: AgentContext, id: string, change: 
         const answer = table().update({
           status: change.decision, decided_by: change.slackUserId, decided_at: now, needs_notice: true, updated_at: now,
         }).eq('id', id);
-        // Only a standing permission can be taken back; only an open question answered.
-        if (change.decision === 'revoked') return answer.eq('status', 'always');
         const open = answer.eq('status', 'pending').gt('expires_at', now);
         return change.decision === 'always' ? open.eq('kind', 'sender') : open;
       }
@@ -183,18 +204,23 @@ export async function changeWakeRequest(auth: AgentContext, id: string, change: 
       case 'use':
         return table().update({ status: 'used', used_at: now, needs_notice: true, updated_at: now })
           .eq('id', id).eq('agent_id', auth.agentId).eq('status', 'once').gt('decided_at', ago(USE_WITHIN_MS));
+      case 'return':
+        // The turn could not be started after all. Only right away: a yes that
+        // did start one is spent.
+        return table().update({ status: 'once', used_at: null, needs_notice: true, updated_at: now })
+          .eq('id', id).eq('agent_id', auth.agentId).eq('status', 'used').gt('used_at', ago(60_000));
     }
   };
   const { data, error } = await query().select(`${COLUMNS}, machine_id, sender_id`).maybeSingle();
   check(error, 'Failed to update wake request');
-  if (data && change.action === 'decide' && (change.decision === 'always' || change.decision === 'revoked')) {
-    // These are about the sender and the machine, so the same sender's
-    // questions for other sessions there are answered with it.
+  if (data && change.action === 'decide' && change.decision === 'always') {
+    // The same sender's questions for other sessions there are answered too.
+    // The permission holds already, so a failure only leaves those open.
     const { machine_id: machineId, sender_id: senderId } = data as unknown as { machine_id: string; sender_id: string };
     const { error: othersError } = await table().update({
-      status: change.decision, decided_by: change.slackUserId, decided_at: now, needs_notice: true, updated_at: now,
-    }).eq('kind', 'sender').eq('machine_id', machineId).eq('sender_id', senderId).eq('status', change.decision === 'always' ? 'pending' : 'always');
-    check(othersError, 'Failed to update the other wake requests');
+      status: 'always', decided_by: change.slackUserId, decided_at: now, needs_notice: true, updated_at: now,
+    }).eq('kind', 'sender').eq('machine_id', machineId).eq('sender_id', senderId).eq('status', 'pending');
+    if (othersError) console.error(`[wake-requests] other questions about the same sender stay open: ${othersError.message}`);
   }
   if (data || change.action !== 'shown') return data;
   // Not the latest version, but where it was posted must not be lost.

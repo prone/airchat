@@ -29,6 +29,11 @@ let answers: { requests: any[]; allowed: string[] } = { requests: [], allowed: [
 let asks: any[] = [];
 let uses: string[] = [];
 let used = false;
+let returned: string[] = [];
+/** The wake-requests endpoint fails. */
+let askDown = false;
+/** Runs while the server answers "use". */
+let onUse = () => {};
 
 const settings = (gate: string) => {
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -60,12 +65,15 @@ beforeAll(async () => {
       return;
     }
     if (req.url?.startsWith('/api/v2/wake-requests')) {
+      if (askDown) return json({ error: 'no table' }, 500);
       if (req.method === 'GET') return json({ _airchat: 'response', data: answers });
       let body = '';
       req.on('data', (d) => { body += d; }).on('end', () => {
         const id = req.url!.split('/')[4];
         if (!id) { asks.push(JSON.parse(body)); return json({ _airchat: 'response', data: { state: 'asked' } }); }
+        if (JSON.parse(body).action === 'return') { returned.push(id); return json({ _airchat: 'response', data: {} }); }
         uses.push(id);
+        onUse();
         if (used) return json({ error: 'used' }, 409);
         const request = answers.requests.find((r) => r.id === id);
         answers = { ...answers, requests: answers.requests.filter((r) => r.id !== id) };
@@ -96,6 +104,9 @@ beforeEach(() => {
   asks = [];
   uses = [];
   used = false;
+  returned = [];
+  askDown = false;
+  onUse = () => {};
   rmSync(home, { recursive: true, force: true });
   mkdirSync(join(home, '.airchat', 'agents'), { recursive: true });
   mkdirSync(cache, { recursive: true });
@@ -320,6 +331,48 @@ describe('asking the user in Slack', () => {
     expect(marker().tier).toBe('reply');
     expect(gate(bash)).toContain('"deny"');
   }, 45000);
+
+  it('still wakes for a listed sender when asking fails', async () => {
+    ask();
+    askDown = true;
+    expect((await waiter(12000)).code).toBe(2);
+  }, 20000);
+
+  it('hands a yes back when the user starts a turn at that moment', async () => {
+    ask();
+    sender = 'nas-fake';
+    answers.requests = [yes('work')];
+    onUse = () => writeFileSync(join(cache, 'sess-s1.busy'), '');
+    expect((await waiter(5000)).code).toBeNull();
+    expect(returned).toEqual(['r-1']);
+    expect(existsSync(join(cache, 'sess-s1.woken'))).toBe(false);
+  }, 15000);
+
+  it('leaves a yes for the session that asked, when two have the same name', async () => {
+    ask();
+    sender = 'nas-fake';
+    answers.requests = [yes('work')];
+    writeFileSync(join(cache, 'woke-m-9'), 'another-session');
+    expect((await waiter(5000)).code).toBeNull();
+    expect(uses).toEqual([]);
+  }, 15000);
+
+  it('ends what a yes allowed when the turn was stopped with Esc, and tells the user about it', () => {
+    const prompt = (text: string) => spawnSync(process.execPath, [join(SCRIPTS, 'check-work.mjs')], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 's1', prompt: text }), cwd: project, env: env(), encoding: 'utf-8',
+    }).stdout;
+    writeFileSync(join(cache, 'sess-s1.woken'), JSON.stringify({ tier: 'act', once: true, senders: ['nas-a'], at: 1 }));
+    prompt('<task-notification>a background command finished</task-notification>');
+    expect(marker().tier).toBe('reply');
+    // Nor does a ticket that was used already keep it.
+    writeFileSync(join(cache, 'sess-s1.woken'), JSON.stringify({ tier: 'act', once: true, senders: ['nas-a'], at: 1 }));
+    prompt(`[AirChat wake ticket ${'a'.repeat(32)}]`);
+    expect(marker().tier).toBe('reply');
+    // The hook talks to this process's server, which cannot answer while it is waited for.
+    writeFileSync(join(home, '.airchat', 'machine.key'), '');
+    rmSync(join(home, '.airchat', 'machine.key'));
+    expect(prompt('I am back')).toContain('After a yes in Slack it worked with its normal tools');
+  }, 15000);
 
   it('does not wake on a yes that was used already', async () => {
     ask();
