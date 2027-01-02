@@ -8,6 +8,9 @@
  *     │                │
  *     └───cancel───────┴──cancel──▶ cancelled   (creator only)
  *
+ * One exception: a person who rejects an open task in Slack cancels it too
+ * (apps/web/lib/approvals.ts).
+ *
  * `renew` keeps a claim: it restarts the time after which the janitor hands a
  * claimed task back to the queue, for work that takes longer than that.
  *

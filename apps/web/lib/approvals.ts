@@ -5,7 +5,7 @@
  *
  *   runner  asks (`request`), and after a yes reports how it goes (`progress`)
  *   bridge  shows what changed (`notices`, `shown`) and records the answer
- *           (`decide`). It is known by the trusted_source flag an
+ *           (`decide`); a no also cancels the task. It is known by the trusted_source flag an
  *           administrator set, never by its name or anything it sends
  *   server  decides the title, channel and requester itself, from the task, so
  *           that a runner cannot show a person something else
@@ -26,7 +26,7 @@ const SLACK_CHANNEL_RE = /^[CGD][A-Z0-9]{2,30}$/;
 const SLACK_TS_RE = /^\d{1,16}\.\d{1,10}$/;
 
 const COLUMNS = 'id, task_id, fingerprint, title, channel, requester, folder, excerpt, status, decided_by, decided_at, '
-  + 'run_status, detail, slack_channel, slack_ts, created_at, updated_at, expires_at, runner:requested_by(name)';
+  + 'run_status, detail, slack_channel, slack_ts, created_at, updated_at, expires_at, runner:requested_by(name), task:task_id(status)';
 
 type Checked<T> = { ok: true; input: T } | { ok: false; error: string };
 const text = (value: unknown, max: number): value is string =>
@@ -155,6 +155,20 @@ export async function listOwnApprovals(auth: AgentContext) {
   return data ?? [];
 }
 
+/**
+ * A rejected task leaves the board, or another agent could still pick it up.
+ * Not when somebody already works on it, and not while another question about
+ * it is open: a no to an old plan, or to one computer, says nothing about that.
+ */
+async function cancelRejected(approvalId: string, taskId: string): Promise<void> {
+  const { data: others, error: othersError } = await table().select('id').eq('task_id', taskId).neq('id', approvalId)
+    .in('status', ['pending', 'approved']).is('run_status', null).limit(1);
+  if (othersError) throw new Error(othersError.message);
+  if (others?.length) return;
+  const { error } = await getSupabaseClient().from('tasks').update({ status: 'cancelled' }).eq('id', taskId).eq('status', 'open');
+  if (error) throw new Error(error.message);
+}
+
 /** Each change is one guarded UPDATE; null when the guard did not hold. */
 export async function changeApproval(auth: AgentContext, id: string, change: ApprovalChange) {
   const now = nowIso();
@@ -178,6 +192,13 @@ export async function changeApproval(auth: AgentContext, id: string, change: App
   };
   const { data, error } = await query().select(COLUMNS).maybeSingle();
   if (error) throw new Error(`Failed to update approval: ${error.message}`);
+  if (data && change.action === 'decide' && change.decision === 'rejected') {
+    // The no is recorded and the runner keeps to it, whatever happens here.
+    const { task_id: taskId } = data as unknown as { task_id: string };
+    try { await cancelRejected(id, taskId); } catch (e) {
+      console.error(`[approvals] task ${taskId} was rejected but could not be cancelled: ${(e as Error).message}`);
+    }
+  }
   if (data || change.action !== 'shown') return data;
   // Not the latest version, but where it was posted must not be lost: without
   // it the bridge would post the same question a second time.
