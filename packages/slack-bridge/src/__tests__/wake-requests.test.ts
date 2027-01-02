@@ -9,6 +9,15 @@ const row = (over: Partial<WakeRow> = {}): WakeRow => ({
 const buttons = (r: WakeRow) => (wakeMessage(r).blocks as any[]).filter((b) => b.type === 'actions').flatMap((b) => b.elements.map((e: any) => e.action_id));
 
 describe('wake questions', () => {
+  it('names the computer and the session first, and keeps the sender apart', () => {
+    for (const [kind, title] of [['work', 'Let a session on pc do this work?'], ['sender', 'Let this message wake a session on pc?']] as const) {
+      const { text, blocks } = wakeMessage(row({ kind })) as { text: string; blocks: any[] };
+      expect([text, blocks[0].text.text]).toEqual([title, title]);
+      const fields = blocks[1].fields.map((f: any) => f.text);
+      expect(fields[0]).toMatch(/^Session that would .*: pc-docs$/);
+      expect(fields[1]).toBe('Message from: nas-a');
+    }
+  });
   it('offers "always" for a sender, never for work', () => {
     expect(buttons(row())).toEqual(['wake_once', 'wake_always', 'wake_reject']);
     expect(buttons(row({ kind: 'work', tools: 'Bash' }))).toEqual(['wake_once', 'wake_reject']);

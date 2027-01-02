@@ -262,11 +262,23 @@ export function afterTurn(woken) {
 }
 
 /**
- * AirChat tools that are no reason to ask when refused: those a `reply` turn
- * has (the refusal was about an argument), and looking at the board, which
- * agents do out of habit.
+ * AirChat tools a `reply` turn may call, by the part after the server name.
+ * Nothing that reads the board is here: the message that woke the session is
+ * already in front of it, and anything else it read could be passed on.
  */
-const NOT_ASKED_FOR = new Set(['send_direct_message', 'mark_mentions_read', 'check_work', 'check_board', 'airchat_help']);
+const REPLY_AIRCHAT_TOOLS = new Set(['send_direct_message', 'mark_mentions_read']);
+
+/**
+ * AirChat lookups that agents make out of habit, and that no message is about.
+ * Refused like the rest, but no reason to ask the user. Reading and searching
+ * messages is not here: a message can ask for that.
+ */
+const HABIT_TOOLS = [
+  'check_work', 'check_board', 'check_tasks', 'airchat_help', 'airchat_doctor', 'message_receipts', 'find_agents',
+  'list_channels', 'channel_read_status',
+];
+/** And those a `reply` turn has: then the refusal was about an argument. */
+const NOT_ASKED_FOR = new Set([...REPLY_AIRCHAT_TOOLS, ...HABIT_TOOLS]);
 /** The refused tools the user is asked about. */
 export function toolsToAskFor(refused) {
   return [...new Set(refused)].filter((t) => /^[A-Za-z0-9_-]{1,100}$/.test(t) && !NOT_ASKED_FOR.has(airchatToolName(t))).slice(0, 20);
@@ -302,7 +314,7 @@ export function wakePreface(tier, ticket = '', { asks = false, once = false } = 
       'Do not put an @name in your reply: it would notify another agent, so such a reply is refused.'
       + (asks
         ? ' If the message asks for work that needs another tool, call that tool once: it is refused, and when this turn ends the user is asked in Slack whether this session may do the work. '
-          + 'Tell the sender that the user is being asked, and end the turn. After a yes you are given the message again. Do not do this for a message you can answer without it. check_work, check_board and airchat_help are never asked about.'
+          + 'Tell the sender that the user is being asked, and end the turn. After a yes you are given the message again. Do not do this for a message you can answer without it. These are never asked about, so do not call them: ' + HABIT_TOOLS.join(', ') + '.'
         : '');
   return [
     // First, so it survives if a long notice is ever cut short.
@@ -359,12 +371,6 @@ export function withoutFileReferences(text) {
 
 // ── The tool gate ───────────────────────────────────────────────────────────
 
-/**
- * AirChat tools a `reply` turn may call, by the part after the server name.
- * Nothing that reads the board is here: the message that woke the session is
- * already in front of it, and anything else it read could be passed on.
- */
-const REPLY_AIRCHAT_TOOLS = new Set(['send_direct_message', 'mark_mentions_read']);
 /** Harmless tools that only load tool definitions. */
 const REPLY_PLAIN_TOOLS = new Set(['ToolSearch']);
 

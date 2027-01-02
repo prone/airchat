@@ -455,6 +455,14 @@ describe('asking for more', () => {
     expect(toolsToAskFor(['Bash', 'mcp__airchat__check_work', 'mcp__airchat__send_direct_message', 'Bash', 'Read', 'mcp__airchat__send_message', 'a b']))
       .toEqual(['Bash', 'Read', 'mcp__airchat__send_message']);
   });
+  it('does not ask about lookups made out of habit, and tells the turn which those are', () => {
+    for (const tool of ['message_receipts', 'check_tasks', 'find_agents']) {
+      expect(toolsToAskFor([`mcp__airchat__${tool}`, `mcp__claude_ai_Airchat__${tool}`])).toEqual([]);
+      expect(wakePreface('reply', '', { asks: true })).toContain(tool);
+    }
+    expect(toolsToAskFor(['mcp__airchat__read_messages', 'mcp__other__check_tasks'])).toEqual(['mcp__airchat__read_messages', 'mcp__other__check_tasks']);
+    expect(wakePreface('reply')).not.toContain('message_receipts');
+  });
   it('a yes ends with its turn, and the setting `act` does not', () => {
     expect(afterTurn({ tier: 'act', once: true, senders: ['nas-a'], at: 5 })).toEqual({ tier: 'reply', senders: ['nas-a'], at: 5, worked: true });
     for (const other of [null, { tier: 'act', senders: [] }, { tier: 'reply', senders: [] }]) expect(afterTurn(other)).toBeNull();
