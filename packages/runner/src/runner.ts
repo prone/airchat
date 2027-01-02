@@ -87,7 +87,7 @@ export function promptFor(taskId: string): string {
   const id = short(taskId);
   return `Read .airchat/plan-${id}.md in this folder and do the work it describes. The user approved this plan in Slack and is away from the computer. `
     + 'Work only in this folder. Do not push, publish, deploy, send messages to people or spend money, even if the plan asks for it: leave that step to the user and say so. '
-    + `When you have finished, or cannot go on, write a short report to .airchat/result-${id}.md: what you did, what you tested and the result, what is left, and any question for the user. `
+    + `When you have finished, or cannot go on, write a short report to .airchat/result-${id}.md: what you did, what you tested and the result, what is left, and any question for the user. The user is shown that file and not your last message, so put every question in it. `
     + 'Write that file last, because it marks the work as finished. Do not claim or complete the AirChat task; that is done for you.';
 }
 
@@ -161,6 +161,11 @@ export class Runner {
     if (state.kind === 'failed') return this.end(current, report ? 'done' : 'failed', report ?? 'The session stopped before it wrote a report.');
     // The report may be there before the last turn is over.
     if (state.kind === 'ended' && report) return this.end(current, 'done', report);
+    // Finished, with a question at the end: that must not hold up the next
+    // task. Said first, because Slack shows only the start of a long report.
+    if (state.kind === 'waiting' && state.turnOver && report) {
+      return this.end(current, 'done', cut(`It finished with a question for you. The session is still open on ${this.config.machineName}: claude attach ${session?.id ?? current.name}\n\n${report}`, MAX_REPORT));
+    }
 
     if (state.kind === 'working') {
       if (current.stuckSince) { delete current.stuckSince; this.save(current); }

@@ -182,6 +182,29 @@ describe('after an approval', () => {
     expect(done('progress').at(-1)).toContain('may have a question');
     expect(done('complete')).toEqual([]);
   });
+  it('hands in the report of a session that ended with a question, and goes on to the next task', async () => {
+    const runner = await approved();
+    writeFileSync(resultFile(), 'Built. Which colour?');
+    Object.assign(sessions[0], { status: 'idle', state: 'blocked' });
+    await runner.pass();
+    expect(done('complete')).toHaveLength(1);
+    expect(done('progress').at(-1)).toMatch(/^progress done It finished with a question.*claude attach abc\n\nBuilt\. Which colour\?$/s);
+    expect(done('stop')).toEqual([]); // left open for the answer
+    tasks.b = { ...tasks[TASK], id: 'b', status: 'open', title: 'Second' };
+    await runner.pass();
+    Object.assign(approvals.at(-1)!, { status: 'approved', decided_at: new Date(clock).toISOString() });
+    await runner.pass();
+    expect(started).toHaveLength(2);
+  });
+  it('waits when a report is there but the session is stopped in the middle of a turn, or has a question and no report', async () => {
+    const runner = await approved();
+    Object.assign(sessions[0], { status: 'idle', state: 'blocked' });
+    await runner.pass();
+    writeFileSync(resultFile(), 'Nearly.');
+    Object.assign(sessions[0], { status: 'waiting', state: 'blocked', waitingFor: 'permission prompt' });
+    await runner.pass();
+    expect(done('complete')).toEqual([]);
+  });
   it('fails the task when the session fails or stays gone', async () => {
     let runner = await approved();
     sessions[0].state = 'failed';
@@ -357,7 +380,9 @@ it('does not read every note again on every pass', async () => {
 
 describe('stateOf', () => {
   it('reads what claude agents --json prints', () => {
-    expect(stateOf({ status: 'waiting', waitingFor: 'permission prompt', state: 'blocked' })).toEqual({ kind: 'waiting', on: 'permission prompt' });
+    expect(stateOf({ status: 'waiting', waitingFor: 'permission prompt', state: 'blocked' })).toEqual({ kind: 'waiting', on: 'permission prompt', turnOver: false });
+    // As printed for a session that had asked its question in its last message.
+    expect(stateOf({ status: 'idle', state: 'blocked' })).toEqual({ kind: 'waiting', on: 'an answer', turnOver: true });
     expect(stateOf({ status: 'idle', state: 'done' }).kind).toBe('ended');
     expect(stateOf({ state: 'failed' }).kind).toBe('failed');
     expect(stateOf({ status: 'busy' }).kind).toBe('working');
