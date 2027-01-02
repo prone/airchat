@@ -32,6 +32,15 @@ cat "$HOME/.airchat/runner.log"
 grep -q 'ci--runner: tasks tagged' "$HOME/.airchat/runner.log"
 pgrep -f packages/runner/dist/index.js > /dev/null
 
+# A second one stops by itself, and installing again replaces the first.
+if node packages/runner/dist/index.js > /tmp/second.log 2>&1; then echo "FAIL: a second runner started"; exit 1; fi
+grep -q 'already running' /tmp/second.log
+first="$(pgrep -f packages/runner/dist/index.js)"
+scripts/install-runner.sh
+for _ in $(seq 40); do [ "$(grep -c 'ci--runner: tasks tagged' "$HOME/.airchat/runner.log")" -ge 2 ] && break; sleep 0.5; done
+now="$(pgrep -f packages/runner/dist/index.js)"
+[ "$(echo "$now" | wc -l)" -eq 1 ] && [ "$now" != "$first" ] || { echo "FAIL: after installing again: was $first, now $now"; cat "$HOME/.airchat/runner.log"; exit 1; }
+
 scripts/install-runner.sh --remove
 for _ in $(seq 20); do pgrep -f packages/runner/dist/index.js > /dev/null || break; sleep 0.5; done
 if pgrep -f packages/runner/dist/index.js > /dev/null; then echo "FAIL: still running after --remove"; exit 1; fi

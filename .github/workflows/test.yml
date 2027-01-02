@@ -90,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -104,13 +104,20 @@ jobs:
         run: npm ci
 
       - name: Build the runner
+        shell: bash
         run: npm run build -w @airchat/shared && npm run build -w @airchat/runner
 
       - name: Run its tests
         run: npx vitest run packages/runner
 
       - name: Install, check and remove the service
+        if: runner.os != 'Windows'
         run: bash scripts/check-runner-service.sh
+
+      - name: Install, check and remove the scheduled task
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: scripts\check-runner-service.ps1
 
   # Applies every migration to an empty database that has a new Supabase
   # project's defaults, then checks what each role can do.
