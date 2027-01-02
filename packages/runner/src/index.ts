@@ -21,6 +21,7 @@ import { Backoff, describeFailure, formatDelay } from '@airchat/shared';
 import { loadConfig, type RunnerConfig } from './config.js';
 import { Runner, type Board } from './runner.js';
 import { ClaudeSessions, findClaude } from './sessions.js';
+import { takePlace } from './single.js';
 
 const AGENT_NAMES_TTL_MS = 10 * 60_000;
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
@@ -91,6 +92,16 @@ async function main(): Promise<void> {
   } catch (e) {
     console.error(`[runner] ${e instanceof Error ? e.message : e}`);
     process.exit(1);
+  }
+  // Before the state file is read: it belongs to the runner that is running.
+  try {
+    if (!(await takePlace())) {
+      console.error('[runner] another runner is already running for this user, so this one stops.');
+      process.exit(1);
+    }
+  } catch (e) {
+    // The check is a safeguard. A system that does not allow it still gets a runner.
+    console.warn(`[runner] could not check for another runner: ${e instanceof Error ? e.message : e}`);
   }
   // Two hyphens: a session is named after its folder with single ones, so no
   // folder called "runner" can become this agent and take its tasks.

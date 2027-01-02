@@ -8,19 +8,38 @@ param([switch]$Remove)
 $ErrorActionPreference = 'Stop'
 $task = 'AirChat Runner'
 
-$existing = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-if ($existing) {
-    Stop-ScheduledTask -TaskName $task
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false
+$log = Join-Path $env:USERPROFILE '.airchat\runner.log'
+
+# Stopping the task ends only conhost. The runner it started goes on by itself,
+# so it is looked for by its command line, which holds this user's log file.
+function Get-RunnerProcess {
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
+        $_.CommandLine -and $_.CommandLine.Contains('\packages\runner\dist\index.js') -and $_.CommandLine.Contains($log)
+    }
 }
-if ($Remove) { Write-Output "Removed the scheduled task `"$task`"."; exit 0 }
+function Remove-Runner {
+    if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $task
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    }
+    # Only the runner: a session it opened is a program of its own and stays.
+    foreach ($i in 1..20) {
+        $running = @(Get-RunnerProcess)
+        if (-not $running) { return }
+        $running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "The runner is still running (process $($running.ProcessId -join ', ')). End it in Task Manager, then run this again."
+}
+
+if ($Remove) { Remove-Runner; Write-Output "Stopped the runner and removed the scheduled task `"$task`"."; exit 0 }
 
 $main = Join-Path (Split-Path $PSScriptRoot -Parent) 'packages\runner\dist\index.js'
 if (-not (Test-Path $main)) { throw "Not built yet: run `"npm install`" and `"npm run build`" in the AirChat folder first." }
 $config = Join-Path $env:USERPROFILE '.airchat\config'
 if (-not (Select-String -Path $config -Pattern '^\s*AIRCHAT_RUNNER\s*=\s*on\s*$' -Quiet)) { throw "Set AIRCHAT_RUNNER=on in $config first." }
 $node = (Get-Command node).Source
-$log = Join-Path $env:USERPROFILE '.airchat\runner.log'
+Remove-Runner
 
 # conhost --headless: no window.
 $arguments = "--headless `"$node`" `"$main`" --log `"$log`""
