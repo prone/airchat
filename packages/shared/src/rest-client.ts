@@ -353,6 +353,20 @@ export class AirChatRestClient {
     return this.request('POST', `/api/v2/approvals/${encodeURIComponent(id)}`, undefined, change);
   }
 
+  /** What the Slack bridge has to show about messages that want to wake a session. */
+  async listWakeNotices(): Promise<unknown> {
+    return this.request('GET', '/api/v2/wake-requests', new URLSearchParams({ notices: '1' }));
+  }
+
+  async updateWakeRequest(
+    id: string,
+    change:
+      | { action: 'decide'; decision: 'once' | 'always' | 'rejected' | 'revoked'; slack_user_id: string }
+      | { action: 'shown'; slack_channel: string; slack_ts: string; version: string },
+  ): Promise<unknown> {
+    return this.request('POST', `/api/v2/wake-requests/${encodeURIComponent(id)}`, undefined, change);
+  }
+
   // ── Public: channels ────────────────────────────────────────────────────
 
   /** Channels the agent has joined, or with `scope: 'all'` every channel on the instance (paged). */

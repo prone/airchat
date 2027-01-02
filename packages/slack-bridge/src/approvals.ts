@@ -30,18 +30,27 @@ export interface SlackPoster {
   update(message: { channel: string; ts: string; text: string; blocks: unknown[] }): Promise<void>;
 }
 
-export interface ApprovalClient {
-  listApprovals(opts: { notices: boolean }): Promise<unknown>;
-  updateApproval(id: string, change: { action: 'shown'; slack_channel: string; slack_ts: string; version: string }
-    | { action: 'decide'; decision: 'approved' | 'rejected'; slack_user_id: string }): Promise<unknown>;
+type Message = { text: string; blocks: unknown[] };
+/** What the board needs to know of a question; the rest is for the functions that word it. */
+export interface BoardRow { id: string; slack_channel: string | null; slack_ts: string | null; updated_at: string }
+
+/** One kind of question: where its rows come from, and how they read in Slack. */
+export interface Questions<Row extends BoardRow, Decision extends string> {
+  /** Everything that changed since it was last shown. */
+  notices(): Promise<Row[]>;
+  update(id: string, change: { action: 'shown'; slack_channel: string; slack_ts: string; version: string }
+    | { action: 'decide'; decision: Decision; slack_user_id: string }): Promise<unknown>;
+  question(row: Row): Message;
+  /** A reply under the question, or null when there is nothing to report. */
+  reply?(row: Row): Message | null;
 }
 
-const plain = (text: string, max: number) => ({ type: 'plain_text' as const, text: text.slice(0, max).replace(/\p{Cs}/gu, '') || ' ', emoji: false });
-const mrkdwn = (text: string) => ({ type: 'mrkdwn' as const, text });
+export const plain = (text: string, max: number) => ({ type: 'plain_text' as const, text: text.slice(0, max).replace(/\p{Cs}/gu, '') || ' ', emoji: false });
+export const mrkdwn = (text: string) => ({ type: 'mrkdwn' as const, text });
 /** For the notification text, which has no plain form. */
-const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+export const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-const person = (row: ApprovalRow) => (row.decided_by && /^[UW][A-Z0-9]+$/.test(row.decided_by) ? `<@${row.decided_by}>` : 'you');
+export const person = (row: { decided_by: string | null }) => (row.decided_by && /^[UW][A-Z0-9]+$/.test(row.decided_by) ? `<@${row.decided_by}>` : 'you');
 
 function outcome(row: ApprovalRow): string {
   if (row.status === 'rejected') return `:no_entry_sign: Rejected by ${person(row)}${row.task?.status === 'cancelled' ? '. The task is cancelled.' : ''}`;
@@ -99,7 +108,7 @@ const slackError = (e: unknown) => String((e as { data?: { error?: unknown } })?
 const RETRY_FIRST_MS = 10_000;
 const RETRY_MAX_MS = 10 * 60_000;
 
-export class ApprovalBoard {
+export class ApprovalBoard<Row extends BoardRow, Decision extends string> {
   private running = false;
   /** What is in Slack but may not be recorded yet, so that nothing is posted twice. */
   private readonly posted = new Map<string, { channel: string; ts: string; version: string }>();
@@ -107,7 +116,7 @@ export class ApprovalBoard {
   private readonly failing = new Map<string, { until: number; pause: number }>();
 
   constructor(
-    private readonly client: ApprovalClient,
+    private readonly questions: Questions<Row, Decision>,
     private readonly slack: SlackPoster,
     private readonly channel: string,
     private readonly log: (line: string) => void = console.error,
@@ -120,8 +129,7 @@ export class ApprovalBoard {
     if (this.running) return;
     this.running = true;
     try {
-      const raw = await this.client.listApprovals({ notices: true }) as { data?: { approvals?: ApprovalRow[] }; approvals?: ApprovalRow[] };
-      for (const row of (raw?.data ?? raw)?.approvals ?? []) {
+      for (const row of await this.questions.notices()) {
         const failed = this.failing.get(row.id);
         if (failed && this.now() < failed.until) continue;
         try {
@@ -136,8 +144,8 @@ export class ApprovalBoard {
     } finally { this.running = false; }
   }
 
-  private async show(row: ApprovalRow): Promise<void> {
-    const message = questionMessage(row);
+  private async show(row: Row): Promise<void> {
+    const message = this.questions.question(row);
     const before = this.posted.get(row.id);
     // A question that was reopened has no place on purpose: it gets a new message.
     let place = row.slack_channel && row.slack_ts ? { channel: row.slack_channel, ts: row.slack_ts } : null;
@@ -152,18 +160,18 @@ export class ApprovalBoard {
       }
       place ??= await this.slack.post({ channel: this.channel, ...message });
       // The question is there now, whatever happens to the reply.
-      const reply = progressMessage(row);
+      const reply = this.questions.reply?.(row);
       if (reply) await this.slack.post({ channel: place.channel, thread_ts: place.ts, ...reply });
       if (this.posted.size > 500) this.posted.clear();
       this.posted.set(row.id, { channel: place.channel, ts: place.ts, version: row.updated_at });
     }
-    await this.client.updateApproval(row.id, { action: 'shown', slack_channel: place.channel, slack_ts: place.ts, version: row.updated_at });
+    await this.questions.update(row.id, { action: 'shown', slack_channel: place.channel, slack_ts: place.ts, version: row.updated_at });
   }
 
   /** Record a tapped button. Returns what to tell the person when it did not count. */
-  async answer(id: string, decision: 'approved' | 'rejected', slackUserId: string): Promise<string | null> {
+  async answer(id: string, decision: Decision, slackUserId: string): Promise<string | null> {
     try {
-      await this.client.updateApproval(id, { action: 'decide', decision, slack_user_id: slackUserId });
+      await this.questions.update(id, { action: 'decide', decision, slack_user_id: slackUserId });
       return null;
     } catch (e) {
       const status = (e as { status?: number }).status;

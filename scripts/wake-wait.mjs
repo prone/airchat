@@ -8,7 +8,8 @@
 //
 // It does nothing unless ~/.airchat/config turns waking on (AIRCHAT_WAKE),
 // and it wakes only for a direct message from a sender on the allowlist
-// (AIRCHAT_WAKE_FROM). What the woken turn may do is enforced by
+// (AIRCHAT_WAKE_FROM), or, with AIRCHAT_WAKE_ASK=on, after the user said yes
+// to it in Slack. What the woken turn may do is enforced by
 // wake-gate.mjs; see wake-lib.mjs for the rules.
 
 import { readFileSync, realpathSync } from 'fs';
@@ -20,15 +21,17 @@ import { formatWork } from './check-work-format.mjs';
 import { homedir } from 'os';
 import {
   wakeSettings, wakeCandidates, wakeBudget, wakePreface, wokenRecord, projectFolder, safeSessionId, waiterCurrent, earlyAnswers, earlyPauseMs,
-  retryPauseMs, withoutFileReferences, newDirectMessages, listedByName, senderPaused, keptWakes, NOTICE_MARK, WAKE_MESSAGE_CHARS,
+  retryPauseMs, withoutFileReferences, newDirectMessages, listedByName, senderPaused, keptWakes, toolsToAskFor, NOTICE_MARK, WAKE_MESSAGE_CHARS,
 } from './wake-lib.mjs';
 import {
   setMarker, clearMarker, readWoken, claimWaiter, claimMention, gateState, subagentsBusy, audit, pruneStale, readMarker,
-  writeTicket, dropTicket, setCurrentSession, currentSession, touchWaiter, turnRunning,
+  writeTicket, dropTicket, setCurrentSession, currentSession, touchWaiter, turnRunning, refusedTools,
 } from './wake-session.mjs';
 
 const WAIT_SECONDS = 50;
 const HELD_WAIT_SECONDS = 15;
+/** A message older than this is not asked about: nobody is waiting for it any more. */
+const ASK_WITHIN_MS = 60 * 60 * 1000;
 // Stop waiting after this long; the next Stop or SessionStart starts another.
 const MAX_LIFETIME_MS = 12 * 60 * 60 * 1000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
@@ -113,7 +116,55 @@ async function machinesByAgent() {
   return new Map((Array.isArray(agents) ? agents : []).map((a) => [String(a.name).toLowerCase(), a.machine]));
 }
 
+/** Messages this process has asked the user about. */
+const asked = new Set();
+/** Set when this session turned out not to be wakeable: checking runs a program, so it is done once. */
+let unfit = false;
+
+/**
+ * The user's answers in Slack: this agent's open questions, yeses nobody has
+ * used yet, and senders that may always wake this machine. Null when asking is
+ * off or the server does not know how.
+ */
+async function slackAnswers() {
+  if (!settings.asks) return null;
+  const res = await client.get('/api/v2/wake-requests');
+  if (res.status === 404 || res.status === 403) return null;
+  if (!res.ok) throw new Error(`wake-requests: HTTP ${res.status}`);
+  const answers = unwrap(await readJsonBody(res));
+  return {
+    requests: Array.isArray(answers?.requests) ? answers.requests : [],
+    allowed: (Array.isArray(answers?.allowed) ? answers.allowed : []).map((s) => String(s).toLowerCase()).filter((s) => s !== settings.self),
+  };
+}
+
+/** Ask the user in Slack about one message. Returns whether they are, or have been, asked. */
+async function askUser(body) {
+  const key = `${body.kind}:${body.mention_id}`;
+  if (asked.has(key)) return true;
+  const res = await client.post('/api/v2/wake-requests', body);
+  // Not a message that can be asked about; the sender is told as before.
+  if (res.status >= 400 && res.status < 500 && res.status !== 429) return false;
+  if (!res.ok) throw new Error(`wake-requests: HTTP ${res.status}`);
+  const state = unwrap(await readJsonBody(res))?.state;
+  if (state !== 'asked') return false;
+  asked.add(key);
+  audit({ event: 'asked', kind: body.kind, session: sessionId, agent: client.agentName });
+  return true;
+}
+
+/** Why this session may not be woken to read and reply, or null when it may. */
+function setupProblem() {
+  // The home folder and the session's folder can each be reached by a link.
+  const homes = [homedir(), real(homedir())];
+  if (!projectFolder(hookInput.cwd, homes) || !projectFolder(real(hookInput.cwd), homes)) return 'session is not in a project folder';
+  const gate = gateState(hookInput.cwd);
+  if (gate === 'missing') return 'tool gate hook not installed';
+  return gate === 'ok' ? null : 'tool gate hook does not work; run "npx airchat" to repair it';
+}
+
 const SAY = {
+  asked: 'this session does not know you yet, so its user is being asked in Slack whether you may wake it',
   sender: 'this session is not set to be woken by you. Its user can allow it with AIRCHAT_WAKE_FROM in ~/.airchat/config',
   pause: 'you have woken this session many times with no person coming by, so it is paused for you until its user types there',
   limit: 'this session has been woken as often as it may be in an hour. It will look again later',
@@ -142,11 +193,11 @@ const logged = new Set();
  * A message arrived. Wake the session if it is idle and the message is from
  * an allowlisted sender; if a turn is running, leave a note for wake-inject.
  * Returns only when there is nothing to wake for, or not yet (`held`).
+ * `mail` false: only the user's answers in Slack are looked at.
  */
-async function onChange(isNew) {
+async function onChange(isNew, mail = true) {
   held = true;
   waitSeconds = HELD_WAIT_SECONDS;
-  const settled = () => { held = false; waitSeconds = WAIT_SECONDS; };
   if (!stillMine()) process.exit(0);
   if (turnRunning(sessionId, hookInput.transcript_path)) {
     if (isNew) setMarker(sessionId, 'pending');
@@ -154,11 +205,29 @@ async function onChange(isNew) {
   }
   // The settings are read again each time, so a change reaches open sessions.
   settings = wakeSettings(readConfig() ?? client.config, client.agentName);
-  if (!settings.wakes) return settled();
+  if (!settings.wakes) { held = false; waitSeconds = WAIT_SECONDS; return; }
   // The user's turn is over but a subagent it started is still at work. The
   // tool gate restricts the whole session, so waking now would stop that work.
   // Asked again after every wait until the subagent is done.
   if (settings.tier !== 'act' && subagentsBusy(sessionId)) return;
+
+  const askedBefore = asked.size;
+  const answers = await slackAnswers();
+  if (answers) {
+    const yes = answers.requests.find((r) => r.status === 'once');
+    if (yes && !unfit) await wakeAfterYes(yes);
+    // A woken turn that reached for other tools: may it have them?
+    const woken = readWoken(sessionId);
+    if (woken?.tier === 'reply' && Array.isArray(woken.mentions) && woken.mentions.length) {
+      const tools = toolsToAskFor(refusedTools(sessionId, woken.at));
+      if (tools.length) for (const id of woken.mentions.slice(0, 3)) await askUser({ kind: 'work', mention_id: id, tools });
+    }
+  }
+  // While a question is open, the answer is looked for after every wait. One
+  // asked just now is not in `answers` yet.
+  const open = () => asked.size > askedBefore || (answers?.requests.length ?? 0) > 0;
+  const settled = () => { held = open(); waitSeconds = held ? HELD_WAIT_SECONDS : WAIT_SECONDS; };
+  if (!mail) return settled();
 
   const res = await client.get('/api/v2/work');
   if (!res.ok) throw new Error(`work: HTTP ${res.status}`);
@@ -166,7 +235,8 @@ async function onChange(isNew) {
   const state = normalizeState(readJson(stateFile));
   const messages = newDirectMessages(payload?.mentions, state.seen);
   const machines = settings.machines.length && messages.some((m) => !listedByName(m, settings)) ? await machinesByAgent() : new Map();
-  const allowed = wakeCandidates(messages, settings, state.seen, (name) => machines.get(name) ?? null);
+  const known = answers ? { ...settings, from: [...settings.from, ...answers.allowed] } : settings;
+  const allowed = wakeCandidates(messages, known, state.seen, (name) => machines.get(name) ?? null);
   // That took a moment: another waiter may have taken over, or a turn begun.
   if (!stillMine()) process.exit(0);
   if (turnRunning(sessionId, hookInput.transcript_path)) return;
@@ -184,7 +254,22 @@ async function onChange(isNew) {
     await tellSenders(list, why, now);
   };
   const strangers = messages.filter((m) => !allowed.includes(m));
-  if (strangers.length) await skip('sender', 'sender not allowed', strangers);
+  if (strangers.length) {
+    const recent = answers ? strangers.filter((m) => !(now - Date.parse(m.timestamp) > ASK_WITHIN_MS)) : [];
+    const waiting = [];
+    for (const m of recent) {
+      // One question at a time per sender; the next message has its turn after it.
+      const open = answers.requests.some((r) => r.kind === 'sender' && String(r.sender?.name).toLowerCase() === String(m.from).toLowerCase())
+        || waiting.some((w) => w.from === m.from);
+      if (open || asked.has(`sender:${m.mention_id}`)) { waiting.push(m); continue; }
+      // No point in a yes that this session could do nothing with.
+      unfit ||= setupProblem() !== null;
+      if (!unfit && await askUser({ kind: 'sender', mention_id: m.mention_id })) waiting.push(m);
+    }
+    if (waiting.length) await skip('asked', 'sender not allowed yet; the user is asked', waiting);
+    const rest = strangers.filter((m) => !waiting.includes(m));
+    if (rest.length) await skip('sender', 'sender not allowed', rest);
+  }
   const paused = allowed.filter((m) => senderPaused(wakeState.wakes, m, wakeState.userAt, now));
   if (paused.length) await skip('pause', 'sender paused until the user types', paused);
 
@@ -196,21 +281,54 @@ async function onChange(isNew) {
   waitSeconds = WAIT_SECONDS;
   if (!wakeBudget(wakeState.wakes, now).allowed) return skip('limit', 'hourly limit', candidates);
   if (settings.tier !== 'act') {
-    // The home folder and the session's folder can each be reached by a link.
-    const homes = [homedir(), real(homedir())];
-    if (!projectFolder(hookInput.cwd, homes) || !projectFolder(real(hookInput.cwd), homes)) return skip('setup', 'session is not in a project folder', candidates);
-    const gate = gateState(hookInput.cwd);
-    if (gate === 'missing') return skip('setup', 'tool gate hook not installed', candidates);
-    if (gate !== 'ok') return skip('setup', 'tool gate hook does not work; run "npx airchat" to repair it', candidates);
+    const problem = setupProblem();
+    if (problem) return skip('setup', problem, candidates);
   }
+  const failed = startTurn(candidates, settings.tier);
+  if (failed) return skip('setup', failed, candidates);
+}
 
+/**
+ * The user said yes in Slack. The yes is used up first, so that it cannot
+ * start two turns; the turn gets the text that was shown there. Returns only
+ * when it could not be used.
+ */
+async function wakeAfterYes(request) {
+  const work = request.kind === 'work';
+  // The next turn needs the gate as well, so a yes does not replace it.
+  const problem = setupProblem();
+  if (problem) { unfit = true; return audit({ event: 'wake-skipped', reason: problem, session: sessionId, agent: client.agentName }); }
+  const res = await client.post(`/api/v2/wake-requests/${encodeURIComponent(request.id)}`, { action: 'use' });
+  // Another session of this agent was first, or it is too late.
+  if (res.status === 409) return;
+  if (!res.ok) throw new Error(`wake-requests: HTTP ${res.status}`);
+  const used = unwrap(await readJsonBody(res))?.request;
+  if (used?.id !== request.id || !used.sender?.name) return;
+  const problemNow = startTurn([{
+    mention_id: used.mention_id, channel: 'direct-messages', from: used.sender.name, source: used.source,
+    content: used.content + (used.cut ? '\n(The message goes on, but the user was shown only this part.)' : ''),
+  }], work ? 'act' : 'reply', work);
+  if (problemNow) audit({ event: 'wake-skipped', reason: problemNow, session: sessionId, agent: client.agentName });
+}
+
+/**
+ * Wake the session with these messages: ends this process. Returns why not
+ * when it could not. `once`: the tier is for this one turn.
+ */
+function startTurn(candidates, tier, once = false) {
+  if (!stillMine()) process.exit(0);
+  const now = Date.now();
+  const senders = [...new Set(candidates.map((m) => String(m.from).toLowerCase()))];
   // Mark the session woken BEFORE anything else, and check it took: the gate
   // reads this file, so a wake without it would be an unrestricted turn. The
   // ticket does the same for the turn the wake starts, whichever session id
   // it runs under and even if a typed prompt lifts the mark first (see
   // check-work.mjs).
   const earlier = readMarker(sessionId, 'woken');
-  const record = wokenRecord(settings.tier, senders, now, readWoken(sessionId));
+  const record = {
+    ...wokenRecord(tier, senders, now, readWoken(sessionId)),
+    ...(once ? { once: true } : settings.asks ? { mentions: candidates.map((m) => String(m.mention_id)) } : {}),
+  };
   const ticket = writeTicket(record);
   const marked = ticket !== null && setMarker(sessionId, 'woken', record)
     && readMarker(sessionId, 'woken') === JSON.stringify(record);
@@ -218,19 +336,20 @@ async function onChange(isNew) {
     if (ticket) dropTicket(ticket);
     if (earlier === null) clearMarker(sessionId, 'woken'); else setMarker(sessionId, 'woken', earlier);
   };
-  if (!marked) { undo(); return skip('setup', 'marker not written', candidates); }
+  if (!marked) { undo(); return 'marker not written'; }
   // A person may have started a turn while this was asking the server. Their
   // turn must not be restricted: take the mark back and hand over to
   // wake-inject.
-  if (turnRunning(sessionId, hookInput.transcript_path)) { undo(); setMarker(sessionId, 'pending'); return; }
+  if (turnRunning(sessionId, hookInput.transcript_path)) { undo(); setMarker(sessionId, 'pending'); return null; }
 
   clearMarker(sessionId, 'calls');
+  const state = normalizeState(readJson(stateFile));
   for (const m of candidates) state.seen[String(m.mention_id)] = now;
   writeJson(stateFile, state);
-  writeJson(wakeFile, { ...(readJson(wakeFile, {}) ?? {}), wakes: [...keptWakes(wakeState.wakes, now), { at: now, from: senders }] });
-  audit({ event: 'wake', session: sessionId, agent: client.agentName, tier: settings.tier, senders, messages: candidates.length });
+  writeJson(wakeFile, { ...(readJson(wakeFile, {}) ?? {}), wakes: [...keptWakes((readJson(wakeFile, {}) ?? {}).wakes, now), { at: now, from: senders }] });
+  audit({ event: 'wake', session: sessionId, agent: client.agentName, tier, ...(once ? { once } : {}), senders, messages: candidates.length });
 
-  process.stderr.write(wakePreface(settings.tier, ticket) + withoutFileReferences(formatWork({ mentions: candidates }, { messageChars: WAKE_MESSAGE_CHARS })) + '\n');
+  process.stderr.write(wakePreface(tier, ticket, { asks: settings.asks, once }) + withoutFileReferences(formatWork({ mentions: candidates }, { messageChars: WAKE_MESSAGE_CHARS })) + '\n');
   process.exit(2);
 }
 
@@ -263,7 +382,9 @@ while (Date.now() - started < MAX_LIFETIME_MS && stillMine()) {
     // the Stop hook's to show; it runs alongside this script. The exception
     // is a session still in a woken state: the Stop hook shows it nothing, so
     // messages that arrived during the woken turn are looked for here.
-    if (first ? readWoken(sessionId) !== null : answer.changed || held) await onChange(answer.changed === true);
+    // An answer in Slack may also have come while no session was waiting.
+    const wasWoken = readWoken(sessionId) !== null;
+    if (first ? wasWoken || settings.asks : answer.changed || held) await onChange(answer.changed === true, !first || wasWoken);
   } catch {
     await sleep(backoff);
     backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);

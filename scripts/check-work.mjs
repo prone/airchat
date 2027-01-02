@@ -2,7 +2,7 @@ import { plan, shouldRequest, normalizeState } from './check-work-plan.mjs';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { openClient, unwrap, cacheDir, readJson, readJsonBody, writeJson } from './hook-client.mjs';
-import { safeSessionId, isTypedPrompt, wakeTickets, ticketRecord } from './wake-lib.mjs';
+import { safeSessionId, isTypedPrompt, wakeTickets, ticketRecord, afterTurn } from './wake-lib.mjs';
 import { setMarker, clearMarker, readWoken, wokenSummary, takeTicket } from './wake-session.mjs';
 
 // check-work.mjs — the "anything for me?" hook.
@@ -73,6 +73,9 @@ if (sessionId) {
   } else if (event === 'Stop' || hookInput.source !== 'compact') {
     // SessionStart also fires when a running turn compacts its context; the
     // turn is still running then.
+    // Before the session counts as idle: an allowance for one turn ends with it.
+    const rest = afterTurn(readWoken(sessionId));
+    if (rest && !setMarker(sessionId, 'woken', rest)) setMarker(sessionId, 'woken', '!');
     clearMarker(sessionId, 'busy');
   }
   inWokenTurn = readWoken(sessionId) !== null;

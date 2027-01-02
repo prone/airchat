@@ -42,6 +42,10 @@ const TIERS = ['off', 'notify', 'reply', 'act'];
  *                                         an agent, or every agent of a machine
  *   AIRCHAT_WAKE_FROM.<agent>=nas-a       senders for one agent (replaces the
  *                                         machine-wide list for that agent)
+ *   AIRCHAT_WAKE_ASK=on                   ask the user in Slack about a sender
+ *                                         that is not listed, and about work a
+ *                                         `reply` turn may not do. Only with
+ *                                         `reply`; off by default
  *
  * Anything unrecognised reads as `off`: a typo must not widen what runs.
  */
@@ -53,15 +57,17 @@ export function wakeSettings(config, agentName) {
   const entries = String(list ?? '').split(',').map((s) => s.trim().toLowerCase());
   const from = entries.filter((s) => AGENT_NAME_RE.test(s));
   const machines = entries.map((s) => MACHINE_RE.exec(s)?.[1]).filter(Boolean);
+  const asks = tier === 'reply' && String(config?.AIRCHAT_WAKE_ASK ?? '').trim().toLowerCase() === 'on';
   return {
     tier,
+    asks,
     self: String(agentName ?? '').toLowerCase(),
     from: [...new Set(from)],
     machines: [...new Set(machines)],
     /** The waiter runs: messages reach a busy session between tool calls. */
     listens: tier !== 'off',
     /** An idle session may be started by a message. */
-    wakes: (tier === 'reply' || tier === 'act') && from.length + machines.length > 0,
+    wakes: (tier === 'reply' || tier === 'act') && (asks || from.length + machines.length > 0),
   };
 }
 
@@ -239,7 +245,25 @@ export function wakeTickets(prompt) {
 export function ticketRecord(ticket, now, earlier = null) {
   const limited = (t) => t !== 'act';
   const tier = (earlier && limited(earlier.tier)) || limited(ticket?.tier) ? 'reply' : 'act';
-  return wokenRecord(tier, Array.isArray(ticket?.senders) ? ticket.senders : [], now, earlier);
+  return {
+    ...wokenRecord(tier, Array.isArray(ticket?.senders) ? ticket.senders : [], now, earlier),
+    ...(Array.isArray(ticket?.mentions) ? { mentions: ticket.mentions } : {}),
+    ...(ticket?.once === true ? { once: true } : {}),
+  };
+}
+
+/**
+ * What is left of a woken marker when its turn ends, or null when it stays as
+ * it is. A yes in Slack was for that one turn: whatever starts the next one,
+ * a background command that finishes for example, is restricted again.
+ */
+export function afterTurn(woken) {
+  return woken?.tier === 'act' && woken.once === true ? wokenRecord('reply', woken.senders ?? [], woken.at) : null;
+}
+
+/** Tools that are never a reason to ask: reading and AirChat have their own rules, and no yes changes those. */
+export function toolsToAskFor(refused) {
+  return [...new Set(refused)].filter((t) => /^[A-Za-z0-9_-]{1,100}$/.test(t) && t !== 'Read' && !REPLY_PLAIN_TOOLS.has(t) && !airchatToolName(t)).slice(0, 20);
 }
 
 /** The process id in a waiter marker, which reads "<pid> <version>". */
@@ -257,13 +281,23 @@ export function waiterCurrent({ holder, pid, parent, startedUnder, current, sess
   return waiterPid(holder) === pid && parent === startedUnder && typeof current === 'string' && current === sessionId;
 }
 
-/** What a woken session is told, above the message itself. */
-export function wakePreface(tier, ticket = '') {
-  const limits = tier === 'act'
+/**
+ * What a woken session is told, above the message itself. `asks`: the user can
+ * be asked in Slack for more. `once`: the user was, and said yes.
+ */
+export function wakePreface(tier, ticket = '', { asks = false, once = false } = {}) {
+  const limits = once
+    ? 'The user of this session read this message in Slack and allowed this session to do what it asks, with its normal tools, in this turn only. '
+      + 'Do that and nothing beyond it, then tell the sender the result with send_direct_message. What is not finished when the turn ends needs a new yes.'
+    : tier === 'act'
     ? 'This session is set to act on such messages with its normal tools.'
     : 'In this turn your tools are limited to reading files in this project and answering the sender on AirChat ' +
       '(send_direct_message to the sender, mark_mentions_read). Other tools are refused; do not look for a way round that. ' +
-      'Do not put an @name in your reply: it would notify another agent, so such a reply is refused.';
+      'Do not put an @name in your reply: it would notify another agent, so such a reply is refused.'
+      + (asks
+        ? ' If the message asks for work that needs another tool, call that tool once: it is refused, and when this turn ends the user is asked in Slack whether this session may do the work. '
+          + 'Tell the sender that the user is being asked, and end the turn. After a yes you are given the message again. Do not do this for a message you can answer without it.'
+        : '');
   return [
     // First, so it survives if a long notice is ever cut short.
     ...(ticket ? [`[AirChat wake ticket ${ticket}]`] : []),

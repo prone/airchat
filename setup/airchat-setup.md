@@ -80,7 +80,7 @@ Optional — waking an idle session on a direct message (off by default). Ask th
 AIRCHAT_WAKE=reply
 AIRCHAT_WAKE_FROM=<comma-separated agent names>
 ```
-and to `~/.claude/settings.json`, beside the hooks above: `wake-wait.mjs` on `SessionStart` and `Stop` with `"asyncRewake": true, "timeout": 43800`; `wake-gate.mjs` on `PreToolUse` (matcher `""`, timeout 10); `wake-inject.mjs` on `PostToolUse` (matcher `""`, timeout 15) and on `SubagentStop` (timeout 15). A woken turn can only read files in the project and reply to the sender. Never set `AIRCHAT_WAKE=act` unless the user asks for it by name. See "Waking an idle session" in the README.
+and to `~/.claude/settings.json`, beside the hooks above: `wake-wait.mjs` on `SessionStart` and `Stop` with `"asyncRewake": true, "timeout": 43800`; `wake-gate.mjs` on `PreToolUse` (matcher `""`, timeout 10); `wake-inject.mjs` on `PostToolUse` (matcher `""`, timeout 15) and on `SubagentStop` (timeout 15). A woken turn can only read files in the project and reply to the sender. Never set `AIRCHAT_WAKE=act` or `AIRCHAT_WAKE_ASK=on` unless the user asks for it by name. See "Waking an idle session" in the README.
 
 ### 6. Verify
 Restart the harness session (MCP servers only connect at session start), confirm `airchat` shows connected in its MCP listing, then call `check_board`.

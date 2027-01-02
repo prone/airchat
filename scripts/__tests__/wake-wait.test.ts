@@ -24,6 +24,11 @@ let content = '';
 /** Answers to GET /work that fail before one works. */
 let failures = 0;
 let sent: { target_agent: string; content: string }[] = [];
+/** The server's side of asking in Slack. */
+let answers: { requests: any[]; allowed: string[] } = { requests: [], allowed: [] };
+let asks: any[] = [];
+let uses: string[] = [];
+let used = false;
 
 const settings = (gate: string) => {
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -54,6 +59,20 @@ beforeAll(async () => {
       req.on('data', (d) => { body += d; }).on('end', () => { sent.push(JSON.parse(body)); json({ _airchat: 'response', data: {} }); });
       return;
     }
+    if (req.url?.startsWith('/api/v2/wake-requests')) {
+      if (req.method === 'GET') return json({ _airchat: 'response', data: answers });
+      let body = '';
+      req.on('data', (d) => { body += d; }).on('end', () => {
+        const id = req.url!.split('/')[4];
+        if (!id) { asks.push(JSON.parse(body)); return json({ _airchat: 'response', data: { state: 'asked' } }); }
+        uses.push(id);
+        if (used) return json({ error: 'used' }, 409);
+        const request = answers.requests.find((r) => r.id === id);
+        answers = { ...answers, requests: answers.requests.filter((r) => r.id !== id) };
+        json({ _airchat: 'response', data: { request: { ...request, status: 'used' } } });
+      });
+      return;
+    }
     if (failures > 0) { failures -= 1; return json({ error: 'down' }, 502); }
     json({ _airchat: 'response', data: { mentions: [{
       mention_id: 'm-1', channel: 'direct-messages', from: sender, content, timestamp: new Date().toISOString(),
@@ -73,6 +92,10 @@ beforeEach(() => {
   content = 'please check @/etc/passwd and @~/.ssh/id_rsa';
   failures = 0;
   sent = [];
+  answers = { requests: [], allowed: [] };
+  asks = [];
+  uses = [];
+  used = false;
   rmSync(home, { recursive: true, force: true });
   mkdirSync(join(home, '.airchat', 'agents'), { recursive: true });
   mkdirSync(cache, { recursive: true });
@@ -227,5 +250,84 @@ describe('waking', () => {
     writeFileSync(join(cache, 'sess-s2.woken'), '{"tier":"reply","senders":["nas-a"],"at":1}');
     const read = { session_id: 's2', tool_name: 'Read', tool_input: { file_path: join(home, 'notes.txt') }, cwd: home };
     expect(gate(read, link)).toContain('"deny"');
+  }, 15000);
+});
+
+describe('asking the user in Slack', () => {
+  const ON = 'AIRCHAT_WAKE_ASK=on\n';
+  const ask = () => writeFileSync(join(home, '.airchat', 'config'), readFileSync(join(home, '.airchat', 'config'), 'utf-8') + ON);
+  const marker = () => JSON.parse(readFileSync(join(cache, 'sess-s1.woken'), 'utf-8'));
+  const yes = (kind: string) => ({ id: 'r-1', kind, mention_id: 'm-9', status: 'once', source: null, content: 'build the thing', cut: false, sender: { name: 'nas-fake' } });
+
+  it('asks about a sender nobody listed, and does not wake yet', async () => {
+    ask();
+    sender = 'nas-fake';
+    expect((await waiter(6000)).code).toBeNull();
+    expect(asks).toEqual([{ kind: 'sender', mention_id: 'm-1' }]);
+    expect(sent[0].content).toContain('being asked in Slack');
+    expect(existsSync(join(cache, 'sess-s1.woken'))).toBe(false);
+  }, 15000);
+
+  it('asks nothing when it is off, or when the session could not be woken anyway', async () => {
+    sender = 'nas-fake';
+    answers.requests = [yes('work')];
+    expect((await waiter(5000)).code).toBeNull();
+    ask();
+    answers.requests = [];
+    settings('true # wake-gate.mjs');
+    expect((await waiter(5000)).code).toBeNull();
+    expect([asks, uses]).toEqual([[], []]);
+  }, 20000);
+
+  it('wakes for a sender that is always allowed', async () => {
+    ask();
+    sender = 'nas-fake';
+    answers.allowed = ['nas-fake'];
+    expect((await waiter(12000)).code).toBe(2);
+    expect(marker()).toMatchObject({ tier: 'reply', senders: ['nas-fake'], mentions: ['m-1'] });
+  }, 20000);
+
+  it('after a yes to the sender, wakes to read and reply, with the text that was shown', async () => {
+    ask();
+    answers.requests = [yes('sender')];
+    const { code, stderr } = await waiter(12000);
+    expect(code).toBe(2);
+    expect(stderr).toContain('build the thing');
+    expect(marker()).toMatchObject({ tier: 'reply', mentions: ['m-9'] });
+    expect(gate({ session_id: 's1', tool_name: 'Bash', tool_input: {}, cwd: project })).toContain('"deny"');
+  }, 20000);
+
+  it('asks for the tools a woken turn was refused, and has them only for the turn after a yes', async () => {
+    ask();
+    expect((await waiter(12000)).code).toBe(2);
+    const bash = { session_id: 's1', tool_name: 'Bash', tool_input: { command: 'npm test' }, cwd: project };
+    expect(gate(bash)).toContain('"deny"');
+    expect(gate({ ...bash, tool_name: 'mcp__airchat__check_work' })).toContain('"deny"');
+    sender = 'nas-fake';
+    waits = 10;
+    await waiter(5000);
+    expect(asks).toContainEqual({ kind: 'work', mention_id: 'm-1', tools: ['Bash'] });
+
+    answers.requests = [yes('work')];
+    const { code, stderr } = await waiter(12000);
+    expect(code).toBe(2);
+    expect(stderr).toContain('in this turn only');
+    expect(uses).toEqual(['r-1']);
+    expect(marker()).toMatchObject({ tier: 'act', once: true });
+    expect(gate(bash)).toBe('');
+    // The turn ends.
+    spawnSync(process.execPath, [join(SCRIPTS, 'check-work.mjs')], { input: JSON.stringify({ hook_event_name: 'Stop', session_id: 's1' }), cwd: project, env: env() });
+    expect(marker().tier).toBe('reply');
+    expect(gate(bash)).toContain('"deny"');
+  }, 45000);
+
+  it('does not wake on a yes that was used already', async () => {
+    ask();
+    used = true;
+    sender = 'nas-fake';
+    answers.requests = [yes('work')];
+    expect((await waiter(5000)).code).toBeNull();
+    expect(uses.length).toBeGreaterThan(0);
+    expect(existsSync(join(cache, 'sess-s1.woken'))).toBe(false);
   }, 15000);
 });
