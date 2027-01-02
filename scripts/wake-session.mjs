@@ -9,7 +9,8 @@
 //                      the senders. Present = the tool gate is on.
 //   sess-<id>.calls    tool calls allowed so far in this woken turn
 //   sess-<id>.pending  a message arrived mid-turn; show it after the next tool
-//   sess-<id>.waiter   pid of the process waiting for messages
+//   sess-<id>.waiter   pid of the process waiting for messages, and the
+//                      version of the scripts it runs
 //   sess-<id>.agent-<agent id>  a subagent of the user's own turn was seen
 //                      using a tool and has not been seen to stop
 //
@@ -20,16 +21,19 @@
 //   sess-claude-<pid>.current  the session id a Claude Code process is on now
 
 import {
-  readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync, openSync, fstatSync, closeSync,
+  readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync, openSync, fstatSync, closeSync, readSync, utimesSync,
 } from 'fs';
 import { join } from 'path';
 import { randomBytes } from 'crypto';
 import { spawnSync } from 'child_process';
 import { homedir } from 'os';
 import { cacheDir } from './hook-client.mjs';
-import { gateCommands } from './wake-lib.mjs';
+import { gateCommands, interruptedAfter, waiterPid } from './wake-lib.mjs';
 
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
+/** A waiter touches its marker on every round; the longest pause is five minutes. */
+const WAITER_QUIET_MS = 10 * 60 * 1000;
+const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const AUDIT_MAX_BYTES = 1024 * 1024;
 /**
  * How long after its last tool call a subagent still counts as working. The
@@ -88,14 +92,46 @@ export function readWoken(sessionId) {
 /**
  * Become this session's waiter unless one is already running. Returns false
  * when another live process holds the role.
+ *
+ * A waiter lives for hours, so one that runs an older version of the scripts
+ * is replaced: it sees that the marker is no longer its own and stops. And a
+ * live process with the right number is not enough, because numbers are used
+ * again: a marker left by a restart can name some other program. Only one
+ * that is still being touched counts.
  */
-export function claimWaiter(sessionId) {
-  const held = Number(readMarker(sessionId, 'waiter'));
-  if (Number.isInteger(held) && held > 0 && held !== process.pid) {
-    try { process.kill(held, 0); return false; } catch { /* gone: take over */ }
+export function claimWaiter(sessionId, version = '') {
+  const marker = readMarker(sessionId, 'waiter');
+  const held = waiterPid(marker);
+  if (Number.isInteger(held) && held > 0 && held !== process.pid && marker === `${held} ${version}`) {
+    try {
+      const quiet = Date.now() - statSync(fileOf(sessionId, 'waiter')).mtimeMs;
+      if (quiet < WAITER_QUIET_MS) { process.kill(held, 0); return false; }
+    } catch { /* gone: take over */ }
   }
-  setMarker(sessionId, 'waiter', String(process.pid));
-  return Number(readMarker(sessionId, 'waiter')) === process.pid;
+  setMarker(sessionId, 'waiter', `${process.pid} ${version}`);
+  return waiterPid(readMarker(sessionId, 'waiter')) === process.pid;
+}
+
+/** Show that this waiter is alive. */
+export function touchWaiter(sessionId) {
+  const now = new Date();
+  try { utimesSync(fileOf(sessionId, 'waiter'), now, now); } catch {}
+}
+
+/** Whether a turn is running: one was started, and neither ended nor was stopped by the user. */
+export function turnRunning(sessionId, transcriptPath) {
+  let since;
+  try { since = statSync(fileOf(sessionId, 'busy')).mtimeMs; } catch { return hasMarker(sessionId, 'busy'); }
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return true;
+  try {
+    const fd = openSync(transcriptPath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      const tail = Buffer.alloc(Math.min(size, TRANSCRIPT_TAIL_BYTES));
+      readSync(fd, tail, 0, tail.length, size - tail.length);
+      return !interruptedAfter(tail.toString('utf-8'), since);
+    } finally { closeSync(fd); }
+  } catch { return true; }
 }
 
 /**

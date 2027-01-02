@@ -16,19 +16,30 @@
 import { resolve, sep, isAbsolute, parse } from 'node:path';
 
 export const DIRECT_MESSAGES_CHANNEL = 'direct-messages';
-export const MAX_WAKES_PER_HOUR = 6;
+export const MAX_WAKES_PER_HOUR = 30;
+/**
+ * Times one agent may wake another before a person has to come by. Two
+ * sessions that keep answering each other stop here instead of running all
+ * night; typing in the session starts the count again, and so does a day.
+ */
+export const MAX_WAKES_PER_SENDER = 20;
+/** Characters of a message shown to a turn that cannot look up the rest. */
+export const WAKE_MESSAGE_CHARS = 6000;
 /** Tool calls one woken turn may make before the rest are refused. */
 export const MAX_TOOLS_PER_WAKE = 40;
 const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 
 const AGENT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,99}$/;
+const MACHINE_RE = /^machine:([a-z0-9][a-z0-9-]{0,99})$/;
 const TIERS = ['off', 'notify', 'reply', 'act'];
 
 /**
  * Wake settings for one agent, from ~/.airchat/config:
  *
  *   AIRCHAT_WAKE=reply                    off (default) | notify | reply | act
- *   AIRCHAT_WAKE_FROM=nas-a,nas-b         senders that may wake any agent here
+ *   AIRCHAT_WAKE_FROM=nas-a,machine:mac   senders that may wake any agent here:
+ *                                         an agent, or every agent of a machine
  *   AIRCHAT_WAKE_FROM.<agent>=nas-a       senders for one agent (replaces the
  *                                         machine-wide list for that agent)
  *
@@ -39,17 +50,18 @@ export function wakeSettings(config, agentName) {
   const tier = TIERS.includes(raw) ? raw : 'off';
   const own = config?.[`AIRCHAT_WAKE_FROM.${agentName}`];
   const list = own !== undefined ? own : config?.AIRCHAT_WAKE_FROM;
-  const from = String(list ?? '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => AGENT_NAME_RE.test(s));
+  const entries = String(list ?? '').split(',').map((s) => s.trim().toLowerCase());
+  const from = entries.filter((s) => AGENT_NAME_RE.test(s));
+  const machines = entries.map((s) => MACHINE_RE.exec(s)?.[1]).filter(Boolean);
   return {
     tier,
+    self: String(agentName ?? '').toLowerCase(),
     from: [...new Set(from)],
+    machines: [...new Set(machines)],
     /** The waiter runs: messages reach a busy session between tool calls. */
     listens: tier !== 'off',
     /** An idle session may be started by a message. */
-    wakes: (tier === 'reply' || tier === 'act') && from.length > 0,
+    wakes: (tier === 'reply' || tier === 'act') && from.length + machines.length > 0,
   };
 }
 
@@ -77,13 +89,46 @@ export function isTypedPrompt(prompt) {
 }
 
 /**
+ * A notice one waiter sends to say that a message did not wake its session.
+ * It never wakes anyone and is never answered with another notice, so two
+ * waiters cannot keep each other busy. Anyone can write this text; all it
+ * gets them is a message that waits.
+ */
+export const NOTICE_MARK = '[AirChat notice]';
+const NOTICE_RE = /^(@[a-z0-9-]+\s+)?\[AirChat notice\]/i;
+
+const senderOf = (m) => String(m.from ?? '').toLowerCase();
+
+/** Whether the sender is listed by name. */
+export function listedByName(m, settings) {
+  return settings.from.includes(senderOf(m));
+}
+
+/**
+ * Whether the sender is on a listed machine. `machineOf` gives the machine
+ * whose key registered an agent, as the server has it: a name that merely
+ * starts like a machine's counts for nothing. Mail from oneself never counts.
+ */
+function listedByMachine(m, settings, machineOf) {
+  const machine = machineOf(senderOf(m));
+  return typeof machine === 'string' && senderOf(m) !== settings.self && settings.machines.includes(machine.toLowerCase());
+}
+
+/**
  * Of the unread mentions, the ones that may wake this session: direct
  * messages, from an allowlisted sender, that this agent has not been shown.
  * `from` is assigned by the server from the sender's key, never taken from
  * the message text.
  */
-export function wakeCandidates(mentions, settings, seen) {
-  if (!settings.wakes || !Array.isArray(mentions)) return [];
+export function wakeCandidates(mentions, settings, seen, machineOf = () => null) {
+  if (!settings.wakes) return [];
+  return newDirectMessages(mentions, seen)
+    .filter((m) => listedByName(m, settings) || listedByMachine(m, settings, machineOf));
+}
+
+/** Direct messages this agent has not been shown, whoever sent them. */
+export function newDirectMessages(mentions, seen) {
+  if (!Array.isArray(mentions)) return [];
   return mentions.filter((m) => {
     const id = String(m?.mention_id ?? '');
     return id
@@ -94,7 +139,7 @@ export function wakeCandidates(mentions, settings, seen) {
       // thread, and a woken turn can only answer its sender. It waits for the
       // next ordinary turn.
       && !m.conversation_id
-      && settings.from.includes(String(m.from ?? '').toLowerCase());
+      && !NOTICE_RE.test(String(m.content ?? ''));
   });
 }
 
@@ -125,10 +170,45 @@ export function earlyPauseMs(count) {
   return count < 2 ? 0 : Math.min(1000 * 2 ** (count - 1), 60_000);
 }
 
-/** Wake times within the last hour, and whether another is allowed. */
+/** The wakes of the last day, as { at, from }. Older versions stored plain times. */
+export function keptWakes(wakes, now) {
+  return (Array.isArray(wakes) ? wakes : [])
+    .map((w) => (Number.isFinite(w) ? { at: w, from: [] } : w))
+    .filter((w) => Number.isFinite(w?.at) && now - w.at < DAY_MS)
+    .map((w) => ({ at: w.at, from: Array.isArray(w.from) ? w.from.map(String) : [] }));
+}
+
+/** Whether another wake is allowed within the hour. */
 export function wakeBudget(wakes, now) {
-  const recent = (Array.isArray(wakes) ? wakes : []).filter((at) => Number.isFinite(at) && now - at < HOUR_MS);
-  return { recent, allowed: recent.length < MAX_WAKES_PER_HOUR };
+  return { allowed: keptWakes(wakes, now).filter((w) => now - w.at < HOUR_MS).length < MAX_WAKES_PER_HOUR };
+}
+
+/**
+ * Whether this sender has woken the agent as often as it may with no person
+ * coming by. A message the server marks as written by a person always may.
+ */
+export function senderPaused(wakes, mention, userAt, now) {
+  if (mention.source === 'claude.ai' || mention.source === 'slack') return false;
+  const since = Number.isFinite(userAt) ? userAt : 0;
+  return keptWakes(wakes, now).filter((w) => w.at > since && w.from.includes(senderOf(mention))).length >= MAX_WAKES_PER_SENDER;
+}
+
+/**
+ * Whether the last thing in a transcript is the user stopping the turn, later
+ * than `since`. Claude Code runs no Stop hook then, so the note that a turn is
+ * running would stay, and no message could wake the session again.
+ */
+export function interruptedAfter(transcriptTail, since) {
+  for (const line of String(transcriptTail).split('\n').reverse()) {
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry?.type !== 'user' && entry?.type !== 'assistant') continue;
+    const content = entry.message?.content;
+    const text = Array.isArray(content) ? content.find((c) => c?.type === 'text')?.text : content;
+    return entry.type === 'user' && typeof text === 'string' && /^\[Request interrupted by user/.test(text)
+      && Date.parse(entry.timestamp) > since;
+  }
+  return false;
 }
 
 // ── Wake tickets ────────────────────────────────────────────────────────────
@@ -162,6 +242,11 @@ export function ticketRecord(ticket, now, earlier = null) {
   return wokenRecord(tier, Array.isArray(ticket?.senders) ? ticket.senders : [], now, earlier);
 }
 
+/** The process id in a waiter marker, which reads "<pid> <version>". */
+export function waiterPid(marker) {
+  return Number(String(marker ?? '').split(' ')[0]);
+}
+
 /**
  * Whether a waiter should carry on: it still holds its session's waiter
  * marker, the Claude Code process that started it is still its parent, and
@@ -169,7 +254,7 @@ export function ticketRecord(ticket, now, earlier = null) {
  * /clear the last one stops being true, and the waiter must not wake anyone.
  */
 export function waiterCurrent({ holder, pid, parent, startedUnder, current, sessionId }) {
-  return Number(holder) === pid && parent === startedUnder && typeof current === 'string' && current === sessionId;
+  return waiterPid(holder) === pid && parent === startedUnder && typeof current === 'string' && current === sessionId;
 }
 
 /** What a woken session is told, above the message itself. */
