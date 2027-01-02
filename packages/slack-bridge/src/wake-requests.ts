@@ -3,7 +3,7 @@
  * do what it asks? Posted and kept up to date by the same board as the
  * runner's approvals. What a message says is shown as plain text only.
  */
-import { mrkdwn, person, plain } from './approvals.js';
+import { escape, mrkdwn, person, plain } from './approvals.js';
 
 export type WakeDecision = 'once' | 'always' | 'rejected' | 'revoked';
 
@@ -62,16 +62,17 @@ export function wakeMessage(row: WakeRow): { text: string; blocks: unknown[] } {
   const work = row.kind === 'work';
   const machine = row.machine?.machine_name ?? 'this computer';
   const sender = row.sender?.name ?? 'unknown';
-  // Agent names have no characters that Slack reads as markup.
-  const title = work ? 'Let a session do this work?' : 'Let this message wake a session?';
+  // The computer is in the title: two sessions that write to each other can
+  // each have a question open at the same time.
+  const title = work ? `Let a session on ${machine} do this work?` : `Let this message wake a session on ${machine}?`;
   const open = row.status === 'pending';
   return {
-    text: open ? title : `${title} (answered)`,
+    text: escape(open ? title : `${title} (answered)`),
     blocks: [
       { type: 'header', text: plain(title, 150) },
       { type: 'section', fields: [
-        plain(`Session: ${row.agent?.name ?? 'unknown'} on ${machine}`, 2000),
-        plain(`From: ${sender}${row.source ? ` (a person, via ${row.source})` : ''}`, 2000),
+        plain(`${work ? 'Session that would do it' : 'Session that would wake'}: ${row.agent?.name ?? 'unknown'}`, 2000),
+        plain(`Message from: ${sender}${row.source ? ` (a person, via ${row.source})` : ''}`, 2000),
         ...(work ? [plain(`It needs: ${row.tools ?? 'its normal tools'}`, 2000)] : []),
       ] },
       ...sections(row.content),
