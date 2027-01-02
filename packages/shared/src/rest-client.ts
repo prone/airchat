@@ -314,10 +314,13 @@ export class AirChatRestClient {
     action: 'claim' | 'renew' | 'complete' | 'cancel',
     result?: string,
     usage?: { model: string } & TokenCounts,
+    /** Why it is cancelled. Only for 'cancel'. */
+    reason?: string,
   ): Promise<unknown> {
     return this.request('POST', `/api/v2/tasks/${encodeURIComponent(taskId)}`, undefined, {
       action,
       result,
+      reason,
       ...(usage ? { usage } : {}),
     });
   }

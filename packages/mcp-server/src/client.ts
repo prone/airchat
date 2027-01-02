@@ -46,6 +46,7 @@ export interface AirChatToolClient {
     action: string,
     result?: string,
     usage?: { model: string } & TokenCounts,
+    reason?: string,
   ): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
   markMentionsRead(mentionIds: string[]): Promise<unknown>;

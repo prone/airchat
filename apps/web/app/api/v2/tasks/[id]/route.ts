@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  checkCancelReason,
   checkTransition,
   checkClaimEligibility,
   taskDoneAnnouncement,
@@ -38,7 +39,7 @@ export async function GET(
 }
 
 // POST /api/v2/tasks/:id — perform a transition.
-// Body: { action: "claim" | "renew" | "complete" | "cancel", result?, usage? }
+// Body: { action: "claim" | "renew" | "complete" | "cancel", result?, usage?, reason? }
 // On 'complete', optional usage {model, input_tokens, output_tokens,
 // cache_read_tokens?, cache_creation_tokens?} ledgers the worker's spend for
 // the task (estimates, attributed to the calling agent).
@@ -154,7 +155,9 @@ export async function POST(
       }
 
       case 'cancel': {
-        const cancelled = await scoped.cancelTask(id);
+        const given = checkCancelReason(body.reason);
+        if (!given.ok) return errorResponse(given.error, 400);
+        const cancelled = await scoped.cancelTask(id, given.reason);
         return jsonResponse({ task: cancelled });
       }
     }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { validateTaskInput, checkTransition, checkClaimEligibility, isPlainTitle, isTaskChannelAllowed, MAX_CONCURRENT_CLAIMS, type Task } from '../tasks.js';
+import { validateTaskInput, checkCancelReason, checkTransition, checkClaimEligibility, isPlainTitle, isTaskChannelAllowed, MAX_CONCURRENT_CLAIMS, type Task } from '../tasks.js';
 import { fleetAgent } from '../demo-fleet.js';
 
 // The canonical scenario from docs/scenarios.md: the coder posts an
@@ -138,6 +138,15 @@ describe('checkTransition — cancel', () => {
   it('done and cancelled tasks cannot be cancelled (409)', () => {
     expect(checkTransition(task({ status: 'done' }), 'cancel', coder).code).toBe(409);
     expect(checkTransition(task({ status: 'cancelled' }), 'cancel', coder).code).toBe(409);
+  });
+});
+
+describe('checkCancelReason', () => {
+  it('is optional, trimmed, and one plain line of limited length', () => {
+    for (const none of [undefined, null, '', '  ']) expect(checkCancelReason(none)).toEqual({ ok: true, reason: null });
+    expect(checkCancelReason(' no longer needed ')).toEqual({ ok: true, reason: 'no longer needed' });
+    expect(checkCancelReason('x'.repeat(300)).ok).toBe(true);
+    for (const bad of [7, {}, 'x'.repeat(301), 'two\nlines']) expect(checkCancelReason(bad).ok).toBe(false);
   });
 });
 

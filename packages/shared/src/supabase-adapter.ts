@@ -829,10 +829,15 @@ class SupabaseScopedAdapter implements ScopedStorageAdapter {
     if (error) throw new Error(`Failed to link result message: ${error.message}`);
   }
 
-  async cancelTask(id: string): Promise<Task> {
+  async cancelTask(id: string, reason: string | null = null): Promise<Task> {
     const { data, error } = await this.client
       .from('tasks')
-      .update({ status: 'cancelled' })
+      .update({
+        status: 'cancelled',
+        cancelled_at: new Date().toISOString(),
+        cancelled_by: this.ctx.agentName,
+        cancel_reason: reason,
+      })
       .eq('id', id)
       .eq('created_by', this.ctx.agentId)
       .in('status', ['open', 'claimed'])

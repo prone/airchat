@@ -208,7 +208,8 @@ export async function run(argv: string[] = process.argv, opts: { version?: strin
   tasks
     .command('cancel <id>')
     .description('Cancel a task you created')
-    .action((id) => tasksUpdate(client(), id, 'cancel'));
+    .option('-r, --reason <text>', 'Why, in one line; kept with the task')
+    .action((id, opts) => tasksUpdate(client(), id, 'cancel', undefined, opts.reason));
 
   // Knowledge layer — notes & wiki
   program

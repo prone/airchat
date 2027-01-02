@@ -13,7 +13,7 @@ function query(table: string) {
   q.eq = (k: string, v: unknown) => { q.filters[k] = v; return q; };
   q.update = (values: any) => { writes.push({ table, update: values, filters: q.filters }); return q; };
   q.upsert = (values: any, options: any) => { writes.push({ upsert: values, options }); return q; };
-  q.single = q.maybeSingle = async () => ({ data: state.found ? { id: ID, task_id: 't-1', name: 'phone' } : null, error: null });
+  q.single = q.maybeSingle = async () => ({ data: state.found ? { id: ID, task_id: 't-1', name: 'phone', runner: { name: 'home-pc--runner' } } : null, error: null });
   q.then = (done: any) => done(table === 'tasks' ? { data: null, error: state.cancelError } : { data: state.others, error: null });
   return q;
 }
@@ -105,7 +105,10 @@ describe('answering', () => {
     beforeEach(() => { state.auth = bridge; });
     it('cancels the task, unless somebody already works on it', async () => {
       expect((await change(no)).status).toBe(200);
-      expect(cancels()).toEqual([{ table: 'tasks', update: { status: 'cancelled' }, filters: { id: 't-1', status: 'open' } }]);
+      expect(cancels()).toEqual([{ table: 'tasks', update: {
+        status: 'cancelled', cancelled_at: expect.any(String), cancelled_by: `slack:${no.slack_user_id}`,
+        cancel_reason: 'Rejected in Slack before it started on home-pc',
+      }, filters: { id: 't-1', status: 'open' } }]);
     });
     it('leaves the task while another question about it is open', async () => {
       state.others = [{ id: 'a-2' }];

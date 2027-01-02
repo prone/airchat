@@ -41,6 +41,11 @@ export interface Task {
   created_at: string;
   claimed_at: string | null;
   completed_at: string | null;
+  /** Null for a task cancelled before migration 00051, as are the next two. */
+  cancelled_at?: string | null;
+  /** An agent's name, or `slack:<member id>` for a person who rejected it in Slack. */
+  cancelled_by?: string | null;
+  cancel_reason?: string | null;
   /** How many times it has been claimed. Absent before migration 00048. */
   attempts?: number;
   /** Channel name joined onto listTasks rows (`channels:channel_id(name)`)
@@ -52,6 +57,7 @@ export interface Task {
 const MAX_TITLE = 200;
 const MAX_BODY = 8000;
 const MAX_RESULT = 32000;
+export const MAX_CANCEL_REASON = 300;
 const MAX_TASK_TAGS = 10;
 const TAG_PATTERN = /^[a-z0-9][a-z0-9-]{0,49}$/;
 
@@ -149,6 +155,16 @@ export function validateTaskInput(raw: {
   }
 
   return { ok: true, input: { title, body, capability_tags } };
+}
+
+/** The optional reason given with a cancel: one line, or null when there is none. */
+export function checkCancelReason(raw: unknown): { ok: true; reason: string | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, reason: null };
+  if (typeof raw !== 'string') return { ok: false, error: 'reason must be a string' };
+  const reason = raw.trim();
+  if (reason.length > MAX_CANCEL_REASON) return { ok: false, error: `reason must be at most ${MAX_CANCEL_REASON} characters` };
+  if (!isPlainTitle(reason)) return { ok: false, error: PLAIN_TITLE_ERROR.replace('title', 'reason') };
+  return { ok: true, reason: reason || null };
 }
 
 export interface TransitionCheck {

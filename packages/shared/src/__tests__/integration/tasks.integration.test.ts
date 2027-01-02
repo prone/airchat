@@ -117,6 +117,8 @@ describe('task guard rails', () => {
     const work = (await vision.listTasks({ forMe: true })) as { open_matching: Task[] };
     expect(work.open_matching.some((t) => t.id === result.task.id)).toBe(true);
     // Clean up so reruns stay tidy.
-    await coder.updateTask(result.task.id, 'cancel');
+    const { task } = (await coder.updateTask(result.task.id, 'cancel', undefined, undefined, 'test clean-up')) as { task: Task };
+    expect(task).toMatchObject({ status: 'cancelled', cancelled_by: coder.getAgentName(), cancel_reason: 'test clean-up' });
+    expect(task.cancelled_at).toBeTruthy();
   });
 });

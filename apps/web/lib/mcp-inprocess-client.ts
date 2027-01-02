@@ -219,10 +219,12 @@ export class InProcessToolClient implements AirChatToolClient {
     action: string,
     result?: string,
     usage?: { model: string } & TokenCounts,
+    reason?: string,
   ): Promise<unknown> {
     return this.postDynamic(taskActionPOST, `/api/v2/tasks/${taskId}`, taskId, {
       action,
       result,
+      reason,
       ...(usage ? { usage } : {}),
     });
   }

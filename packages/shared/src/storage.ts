@@ -300,7 +300,8 @@ export interface ScopedStorageAdapter {
    *  completion is stored before the announcement posts (never after — see
    *  the complete handler), so the link is a best-effort second write. */
   linkTaskResultMessage(id: string, resultMessageId: string): Promise<void>;
-  cancelTask(id: string): Promise<Task>;
+  /** Records the bound agent as the one who cancelled it. */
+  cancelTask(id: string, reason?: string | null): Promise<Task>;
   /** The bound agent's own capability card, or null when none declared. */
   getOwnCard(): Promise<Record<string, unknown> | null>;
   /**
