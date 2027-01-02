@@ -67,6 +67,7 @@ describe('parseAgentList', () => {
   it('takes valid agent names only', async () => {
     const { parseAgentList } = await import('../setup-helpers.js');
     expect(parseAgentList(' NAS-a, nas-b,nas-a, , bad name, *, -x')).toEqual(['nas-a', 'nas-b']);
+    expect(parseAgentList('machine:Laptop, nas-a, machine:*')).toEqual(['machine:laptop', 'nas-a']);
     expect(parseAgentList('')).toEqual([]);
   });
 });

@@ -42,6 +42,7 @@ const stopHookActive = hookInput.stop_hook_active === true;
 // switches the restriction on for the session it is in.
 const sessionId = safeSessionId(hookInput.session_id);
 let inWokenTurn = false;
+let typed = false;
 if (sessionId) {
   if (event === 'UserPromptSubmit') {
     setMarker(sessionId, 'busy');
@@ -60,6 +61,7 @@ if (sessionId) {
     // came from a wake. A person who pastes such a line stays restricted for
     // one more prompt.
     if (!named.length && isTypedPrompt(hookInput.prompt)) {
+      typed = true;
       const woken = readWoken(sessionId);
       if (woken) {
         clearMarker(sessionId, 'woken');
@@ -91,6 +93,13 @@ if (inWokenTurn) process.exit(0);
 const client = openClient();
 if (!client) process.exit(0);
 const { agentName } = client;
+
+// A person is here, so senders that had used up their wakes may wake again.
+if (typed) {
+  const wakeFile = join(cacheDir, `wake-state-${agentName}.json`);
+  const wakeState = readJson(wakeFile);
+  if (wakeState) writeJson(wakeFile, { ...wakeState, userAt: Date.now() });
+}
 
 // ── State — PER AGENT ───────────────────────────────────────────────────────
 //

@@ -148,7 +148,7 @@ async function askSlack(p: Prompts, existing: Record<string, string>): Promise<S
 }
 
 /** Waking is Claude Code only: it relies on its hooks. */
-async function askWake(p: Prompts, existing: Record<string, string>): Promise<string[] | undefined> {
+async function askWake(p: Prompts, existing: Record<string, string>, machineName: string): Promise<string[] | undefined> {
   const tier = (existing.AIRCHAT_WAKE ?? '').toLowerCase();
   console.log(`  ${dim('A direct message normally waits until you next type. Waking lets a message from an')}`);
   console.log(`  ${dim('agent you name start a turn in an idle session. That turn can only read files in the')}`);
@@ -158,7 +158,8 @@ async function askWake(p: Prompts, existing: Record<string, string>): Promise<st
     console.log(`  ${dim('turn has every tool and is NOT restricted. Set AIRCHAT_WAKE=reply in ~/.airchat/config to change it.')}`);
   }
   if (!await p.askYesNo('Let chosen agents wake idle Claude Code sessions on this machine?', ['reply', 'act', 'notify'].includes(tier))) return undefined;
-  return parseAgentList(await p.ask('Agents allowed to wake them (comma-separated names, blank for none yet)', existing.AIRCHAT_WAKE_FROM));
+  console.log(`  ${dim('machine:<name> allows every session on that machine, including ones you start later.')}`);
+  return parseAgentList(await p.ask('Who may wake them (agent names or machine:<name>, comma-separated)', existing.AIRCHAT_WAKE_FROM || `machine:${machineName}`));
 }
 
 async function collectConfig(p: Prompts, rotating: boolean): Promise<SetupConfig> {
@@ -205,7 +206,7 @@ async function collectConfig(p: Prompts, rotating: boolean): Promise<SetupConfig
   console.log('');
   const slack = await askSlack(p, existing);
   console.log('');
-  const wakeFrom = harnesses.includes('claude') ? await askWake(p, existing) : undefined;
+  const wakeFrom = harnesses.includes('claude') ? await askWake(p, existing, machineName) : undefined;
   console.log('');
   return { server, webUrl, adminSecret, machineName, harnesses, repo, slack, wakeFrom };
 }

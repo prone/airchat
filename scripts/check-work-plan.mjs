@@ -26,6 +26,9 @@ export const FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 const SEEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 
+/** Characters shown of a message the first time; a repeated reminder shows less. */
+const FIRST_TIME_CHARS = 2000;
+
 const STOP_PREFACE = [
   'A message for you arrived on AirChat while you were working.',
   'If it asks you something you can answer, reply on AirChat (send_direct_message or send_message), then call mark_mentions_read. If it only acknowledges or thanks, mark it read and do not reply.',
@@ -86,7 +89,7 @@ export function plan({ event, payload, state, now, stopHookActive = false }) {
     }
     markSeen(fresh);
     next.stopPickups.push(now);
-    return { mode: 'block', text: STOP_PREFACE + formatWork({ mentions: fresh }), state: next };
+    return { mode: 'block', text: STOP_PREFACE + formatWork({ mentions: fresh }, { messageChars: FIRST_TIME_CHARS }), state: next };
   }
 
   const reminderDue = event === 'SessionStart' || now - state.lastFull >= REMINDER_INTERVAL_MS;
@@ -99,7 +102,7 @@ export function plan({ event, payload, state, now, stopHookActive = false }) {
 
   if (fresh.length) {
     markSeen(fresh);
-    return { mode: 'context', text: formatWork({ mentions: fresh }), state: next };
+    return { mode: 'context', text: formatWork({ mentions: fresh }, { messageChars: FIRST_TIME_CHARS }), state: next };
   }
   return { mode: 'none', text: '', state: next };
 }

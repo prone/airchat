@@ -55,9 +55,9 @@ export function unmanagedConfigLines(existing: string, managedKeys: readonly str
   });
 }
 
-/** Agent names from a comma-separated answer; invalid ones are left out. */
+/** Agent names and `machine:<name>` entries from a comma-separated answer; invalid ones are left out. */
 export function parseAgentList(answer: string): string[] {
-  const names = answer.split(',').map((s) => s.trim().toLowerCase()).filter((s) => /^[a-z0-9][a-z0-9-]{0,99}$/.test(s));
+  const names = answer.split(',').map((s) => s.trim().toLowerCase()).filter((s) => /^(machine:)?[a-z0-9][a-z0-9-]{0,99}$/.test(s));
   return [...new Set(names)];
 }
 

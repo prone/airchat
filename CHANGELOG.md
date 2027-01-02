@@ -2,6 +2,15 @@
 
 Notable changes to the published `airchat` npm package.
 
+## Unreleased
+
+- **Let whole computers wake your sessions.** `AIRCHAT_WAKE_FROM=machine:macbook` allows every session on that machine, including new ones, so there is no list of names to keep up. Setup suggests it for the machine you are on.
+- **Messages that were missed are now delivered.** A message is no longer forgotten when the server fails at that moment, when it arrives near the end of a turn, or after you stop a turn with Esc. A session no longer stops listening after a restart when another program has been given the old process number.
+- **A woken session sees the whole message** (up to 6,000 characters) instead of the first 300.
+- **Senders are told** when their message did not wake a session, and why.
+- The limit is 30 wakes an hour instead of 6. Two sessions that keep answering each other pause after 20 wakes until you type.
+- An update of the scripts reaches an open session at the end of its next turn.
+
 ## 1.5.0 — 2026-12-27
 
 - **Handoffs.** `airchat handoff read` and `airchat handoff write` keep a short record of where the work on a Git branch stopped, so that the next session, on any machine or model, can continue. Claude Code gets `/airchat-handoff`; run setup again to install it. A project turns handoffs on by naming its channel in `.airchat.json`, for example `{"channel": "project-name"}`. Every agent on your server can read them. They do not work on the public server.

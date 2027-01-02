@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import {
   wakeSettings, isTypedPrompt, wakeCandidates, wakeBudget, gateDecision, readablePath, safeSessionId,
   wokenRecord, wakeTickets, ticketRecord, wakePreface, waiterCurrent, hasGateHook, projectFolder,
+  newDirectMessages, senderPaused, interruptedAfter, NOTICE_MARK, MAX_WAKES_PER_SENDER,
   MAX_WAKES_PER_HOUR, MAX_TOOLS_PER_WAKE, retryPauseMs, earlyAnswers, earlyPauseMs } from '../wake-lib.mjs';
 
 // The paths below are written the Unix way. On Windows they get a drive in
@@ -93,6 +94,45 @@ describe('wakeCandidates', () => {
   });
 });
 
+describe('trusting a machine', () => {
+  const settings = wakeSettings({ AIRCHAT_WAKE: 'reply', AIRCHAT_WAKE_FROM: 'machine:MAC, phone, machine:, machine:*, machine:a b' }, 'mac-a');
+  const machines: Record<string, string> = { 'mac-new': 'mac', 'mac-a': 'mac', 'other-x': 'other' };
+  const allowed = (from: string, over = {}) =>
+    wakeCandidates([{ mention_id: 'm1', channel: 'direct-messages', from, content: 'hi', ...over }], settings, {}, (n: string) => machines[n] ?? null).length === 1;
+
+  it('reads machines and names from one list', () => {
+    expect(settings).toMatchObject({ from: ['phone'], machines: ['mac'], wakes: true });
+  });
+  it('lets any agent of that machine wake, by what the server says and not by its name', () => {
+    expect(allowed('mac-new')).toBe(true);
+    expect(allowed('phone')).toBe(true);
+    expect(allowed('other-x')).toBe(false);
+    expect(allowed('mac-evil')).toBe(false); // named like one, registered by nobody we know
+    expect(allowed('mac-a')).toBe(false); // itself
+    expect(allowed('mac-new', { conversation_id: 'x' })).toBe(false);
+  });
+  it('never wakes for a notice, so two waiters cannot keep each other going', () => {
+    for (const content of [`@mac-a ${NOTICE_MARK} not read yet`, `${NOTICE_MARK} x`]) expect(allowed('mac-new', { content })).toBe(false);
+    expect(allowed('mac-new', { content: `what does ${NOTICE_MARK} mean?` })).toBe(true);
+    expect(newDirectMessages([{ mention_id: 'm', channel: 'direct-messages', from: 'x', content: 'hi' }], {})).toHaveLength(1);
+  });
+});
+
+describe('interruptedAfter', () => {
+  const line = (type: string, text: string, timestamp = '2027-01-02T12:00:00Z') => JSON.stringify({ type, timestamp, message: { content: [{ type: 'text', text }] } });
+  const stop = line('user', '[Request interrupted by user for tool use]');
+  const before = Date.parse('2027-01-02T11:59:00Z');
+  it('sees that the user stopped the last turn', () => {
+    expect(interruptedAfter([line('assistant', 'hm'), stop, '{"type":"last-prompt"}', '{"half'].join('\n'), before)).toBe(true);
+  });
+  it('does not when a turn is running', () => {
+    expect(interruptedAfter([stop, line('user', 'go on')].join('\n'), before)).toBe(false);
+    expect(interruptedAfter(stop, Date.parse('2027-01-02T12:00:01Z'))).toBe(false); // a prompt since, not yet written
+    expect(interruptedAfter(line('assistant', '[Request interrupted by user]'), before)).toBe(false);
+    expect(interruptedAfter('', before)).toBe(false);
+  });
+});
+
 describe('wakeBudget', () => {
   it('allows a limited number of wakes an hour', () => {
     const now = 10_000_000;
@@ -100,7 +140,20 @@ describe('wakeBudget', () => {
     expect(wakeBudget(wakes.slice(1), now).allowed).toBe(true);
     expect(wakeBudget(wakes, now).allowed).toBe(false);
     expect(wakeBudget(wakes, now + 3_600_001).allowed).toBe(true);
-    expect(wakeBudget('junk' as unknown as number[], now)).toEqual({ recent: [], allowed: true });
+    expect(wakeBudget('junk' as unknown as number[], now).allowed).toBe(true);
+  });
+
+  it('pauses a sender until a person comes by, and nobody else', () => {
+    const now = 100_000_000;
+    const wakes = Array.from({ length: MAX_WAKES_PER_SENDER }, (_, i) => ({ at: now - (i + 1) * 60_000, from: ['nas-a'] }));
+    const from = (name: string, source?: string) => ({ from: name, source });
+    expect(senderPaused(wakes, from('NAS-A'), undefined, now)).toBe(true);
+    expect(senderPaused(wakes.slice(1), from('nas-a'), undefined, now)).toBe(false);
+    expect(senderPaused(wakes, from('nas-b'), undefined, now)).toBe(false);
+    expect(senderPaused(wakes, from('nas-a'), now - 30_000, now)).toBe(false);
+    // A person writing through claude.ai or Slack, as marked by the server.
+    expect(senderPaused(wakes, from('nas-a', 'claude.ai'), undefined, now)).toBe(false);
+    expect(senderPaused(wakes, from('nas-a'), undefined, now + 25 * 3_600_000)).toBe(false);
   });
 });
 
