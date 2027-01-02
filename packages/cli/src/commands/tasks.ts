@@ -11,6 +11,10 @@ function printTask(task: Task) {
     const firstLine = oneLine(String(task.result).split(/[\n\u2028\u2029]/)[0]);
     console.log(`            → ${firstLine.slice(0, 100)}`);
   }
+  if (task.cancelled_by && task.status === 'cancelled') {
+    const why = task.cancel_reason ? `: ${oneLine(task.cancel_reason).slice(0, 100)}` : '';
+    console.log(`            × ${oneLine(task.cancelled_by)}${why}`);
+  }
 }
 
 export async function tasksList(
@@ -54,7 +58,8 @@ export async function tasksUpdate(
   id: string,
   action: 'claim' | 'complete' | 'cancel',
   result?: string,
+  reason?: string,
 ) {
-  const data = await client.updateTask(id, action, result) as { task: Task };
+  const data = await client.updateTask(id, action, result, undefined, reason) as { task: Task };
   console.log(`\n✓ Task ${oneLine(data.task.id).slice(0, 8)} → ${oneLine(data.task.status)}\n`);
 }

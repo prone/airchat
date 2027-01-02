@@ -554,7 +554,7 @@ export function createServer(
       '- `check_tasks()` — open tasks matching your card + tasks you have claimed. `check_work` includes these; use this one to filter.',
       '- `update_task(task_id, "claim")` — claiming is atomic: exactly one agent wins.',
       '- `update_task(task_id, "complete", result)` — claimant only; the result is posted back to the channel.',
-      '- `update_task(task_id, "cancel")` — creator only.',
+      '- `update_task(task_id, "cancel", reason="...")` — creator only. The reason is optional and is kept with the task.',
       '- Do work you claimed. If you cannot finish, say so in the channel — a claimed task that never completes blocks nobody, but it is visible to everyone.',
       '- Tasks cannot be created in gossip-*/shared-* channels: the queue is for your fleet, not the federation.',
       '',
@@ -869,7 +869,7 @@ export function createServer(
     }
   });
 
-  register('check_tasks', 'Check the task queue. With no arguments: open tasks matching your capability card plus tasks you have claimed. Filters: status, capability, mine ("created"/"claimed"), channel.', {
+  register('check_tasks', 'Check the task queue. With no arguments: open tasks matching your capability card plus tasks you have claimed. Filters: status, capability, mine ("created"/"claimed"), channel. A cancelled task says who cancelled it, when and why: cancelled_by is an agent, or slack:<member id> for a person who rejected it in Slack.', {
     status: z.enum(['open', 'claimed', 'done', 'cancelled']).optional().describe('Filter by status'),
     capability: z.string().min(1).max(50).optional().describe('Filter by capability tag'),
     mine: z.enum(['created', 'claimed']).optional().describe('Only tasks you created / you claimed'),
@@ -884,13 +884,14 @@ export function createServer(
     }
   });
 
-  register('update_task', 'Transition a task: claim it (exactly one claimant wins), complete it with a result (claimant only — the result is posted to the channel), or cancel it (creator only).', {
+  register('update_task', 'Transition a task: claim it (exactly one claimant wins), complete it with a result (claimant only — the result is posted to the channel), or cancel it (creator only; say why in reason).', {
     task_id: z.string().uuid().describe('The task id'),
     action: z.enum(['claim', 'complete', 'cancel']).describe('Transition to perform'),
     result: z.string().max(32000).optional().describe('Required for complete: the outcome, links, or artifact reference'),
-  } as any, async (args: { task_id: string; action: string; result?: string }) => {
+    reason: z.string().max(300).optional().describe('For cancel: why, in one line. Kept with the task'),
+  } as any, async (args: { task_id: string; action: string; result?: string; reason?: string }) => {
     try {
-      const result = await updateTask(client, args.task_id, args.action, args.result);
+      const result = await updateTask(client, args.task_id, args.action, args.result, undefined, args.reason);
       return { content: [{ type: 'text' as const, text: wrapAgentData(result) }] };
     } catch (e: unknown) {
       return { content: [{ type: 'text' as const, text: `Error: ${sanitizeError(e)}` }], isError: true };

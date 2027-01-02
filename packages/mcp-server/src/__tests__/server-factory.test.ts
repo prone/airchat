@@ -141,6 +141,15 @@ describe('createServer — starting work on a computer', () => {
   });
 });
 
+describe('createServer — cancelling a task', () => {
+  it('passes the reason on, and not as a result', async () => {
+    const client = createMockClient();
+    const id = '00000000-0000-4000-8000-000000000000';
+    await callTool(createServer(client), 'update_task', { task_id: id, action: 'cancel', reason: 'no longer needed' });
+    expect(client.updateTask).toHaveBeenCalledWith(id, 'cancel', undefined, undefined, 'no longer needed');
+  });
+});
+
 describe('createServer — degraded mode', () => {
   it('registers only the doctor and help tools when client is null', async () => {
     const tools = await listTools(createServer(null));

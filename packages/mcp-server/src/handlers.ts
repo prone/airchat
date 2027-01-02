@@ -203,8 +203,9 @@ export async function updateTask(
   action: string,
   result?: string,
   usage?: { model: string } & TokenCounts,
+  reason?: string,
 ) {
-  return client.updateTask(taskId, action, result, usage);
+  return client.updateTask(taskId, action, result, usage, reason);
 }
 
 export async function markMentionsRead(

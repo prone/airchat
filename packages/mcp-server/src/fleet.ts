@@ -259,7 +259,12 @@ export async function runModel(
       return { status, task_id: task.id, model: resolvedName ?? '(worker default)', result: current.result };
     }
     if (status === 'cancelled') {
-      return { status, task_id: task.id, note: 'Task was cancelled before completion' };
+      return {
+        status,
+        task_id: task.id,
+        note: 'Task was cancelled before completion',
+        ...(current.cancelled_by ? { cancelled_by: current.cancelled_by, cancel_reason: current.cancel_reason } : {}),
+      };
     }
   }
 

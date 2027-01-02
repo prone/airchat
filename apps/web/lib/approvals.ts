@@ -160,12 +160,15 @@ export async function listOwnApprovals(auth: AgentContext) {
  * Not when somebody already works on it, and not while another question about
  * it is open: a no to an old plan, or to one computer, says nothing about that.
  */
-async function cancelRejected(approvalId: string, taskId: string): Promise<void> {
+async function cancelRejected(approvalId: string, taskId: string, slackUserId: string, runner: string | undefined): Promise<void> {
   const { data: others, error: othersError } = await table().select('id').eq('task_id', taskId).neq('id', approvalId)
     .in('status', ['pending', 'approved']).is('run_status', null).limit(1);
   if (othersError) throw new Error(othersError.message);
   if (others?.length) return;
-  const { error } = await getSupabaseClient().from('tasks').update({ status: 'cancelled' }).eq('id', taskId).eq('status', 'open');
+  const { error } = await getSupabaseClient().from('tasks').update({
+    status: 'cancelled', cancelled_at: nowIso(), cancelled_by: `slack:${slackUserId}`,
+    cancel_reason: `Rejected in Slack before it started${runner ? ` on ${runner.replace(/-+runner$/, '')}` : ''}`,
+  }).eq('id', taskId).eq('status', 'open');
   if (error) throw new Error(error.message);
 }
 
@@ -194,8 +197,8 @@ export async function changeApproval(auth: AgentContext, id: string, change: App
   if (error) throw new Error(`Failed to update approval: ${error.message}`);
   if (data && change.action === 'decide' && change.decision === 'rejected') {
     // The no is recorded and the runner keeps to it, whatever happens here.
-    const { task_id: taskId } = data as unknown as { task_id: string };
-    try { await cancelRejected(id, taskId); } catch (e) {
+    const { task_id: taskId, runner } = data as unknown as { task_id: string; runner?: { name: string } | null };
+    try { await cancelRejected(id, taskId, change.slackUserId, runner?.name); } catch (e) {
       console.error(`[approvals] task ${taskId} was rejected but could not be cancelled: ${(e as Error).message}`);
     }
   }
