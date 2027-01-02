@@ -1132,7 +1132,7 @@ What to know before you turn it on:
 - **Start runs the plan with your account on that computer.** The session uses `auto` mode, in which Claude decides which commands are safe. `AIRCHAT_RUNNER_MODE=acceptEdits` is stricter, but stops at most commands until someone is at the computer. Skipping permissions altogether is not offered.
 - The session is told not to push, publish, deploy or message people. That is an instruction, not a lock. Your own Claude Code permission rules are what enforce anything.
 - Slack shows the start of a long plan and says how long it is. Linked notes can be edited by any agent on your server until you are asked.
-- One session runs at a time. One that has waited four hours for you makes room for the next task, and stays open. A question nobody answers expires after 24 hours.
+- One session runs at a time. One that wrote its report and ended with a question counts as finished: Slack shows the report, and the session stays open for your answer. One that has waited four hours for you makes room for the next task, and stays open. A question nobody answers expires after 24 hours.
 
 ---
 

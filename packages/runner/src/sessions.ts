@@ -7,8 +7,11 @@ import type { Mode } from './config.js';
 
 export type SessionState =
   | { kind: 'working' }
-  /** Stuck until someone answers, for example a permission question. */
-  | { kind: 'waiting'; on: string }
+  /**
+   * Needs a person. `turnOver`: it ended its turn with a question, as against
+   * being stopped in the middle of one, for example by a permission question.
+   */
+  | { kind: 'waiting'; on: string; turnOver: boolean }
   /** The turn is over. */
   | { kind: 'ended' }
   | { kind: 'failed' }
@@ -27,7 +30,9 @@ export interface Sessions {
 export function stateOf(session: ListedSession | undefined): SessionState {
   if (!session) return { kind: 'missing' };
   if (session.state === 'failed' || session.state === 'stopped') return { kind: 'failed' };
-  if (session.state === 'blocked' || session.status === 'waiting') return { kind: 'waiting', on: session.waitingFor ?? 'an answer' };
+  if (session.state === 'blocked' || session.status === 'waiting') {
+    return { kind: 'waiting', on: session.waitingFor ?? 'an answer', turnOver: session.status === 'idle' && !session.waitingFor };
+  }
   if (session.state === 'done') return { kind: 'ended' };
   return { kind: 'working' };
 }
