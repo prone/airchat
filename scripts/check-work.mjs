@@ -2,7 +2,7 @@ import { plan, shouldRequest, normalizeState } from './check-work-plan.mjs';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { openClient, unwrap, cacheDir, readJson, readJsonBody, writeJson } from './hook-client.mjs';
-import { safeSessionId, isTypedPrompt, wakeTickets, ticketRecord } from './wake-lib.mjs';
+import { safeSessionId, isTypedPrompt, wakeTickets, ticketRecord, afterTurn } from './wake-lib.mjs';
 import { setMarker, clearMarker, readWoken, wokenSummary, takeTicket } from './wake-session.mjs';
 
 // check-work.mjs — the "anything for me?" hook.
@@ -41,6 +41,10 @@ const stopHookActive = hookInput.stop_hook_active === true;
 // carries a one-time ticket in its text, and the prompt that delivers it
 // switches the restriction on for the session it is in.
 const sessionId = safeSessionId(hookInput.session_id);
+const endAllowance = () => {
+  const rest = afterTurn(readWoken(sessionId));
+  if (rest && !setMarker(sessionId, 'woken', rest)) setMarker(sessionId, 'woken', '!');
+};
 let inWokenTurn = false;
 let typed = false;
 if (sessionId) {
@@ -69,10 +73,17 @@ if (sessionId) {
         const summary = wokenSummary(sessionId, woken);
         if (summary) console.log(summary + '\n');
       }
+    } else if (!tickets.length) {
+      // A turn nobody typed and no wake started: a background command that
+      // finished, for example. A turn stopped with Esc has no Stop event, so
+      // what a yes in Slack allowed for it may still stand, and ends here.
+      endAllowance();
     }
   } else if (event === 'Stop' || hookInput.source !== 'compact') {
     // SessionStart also fires when a running turn compacts its context; the
     // turn is still running then.
+    // Before the session counts as idle: an allowance for one turn ends with it.
+    endAllowance();
     clearMarker(sessionId, 'busy');
   }
   inWokenTurn = readWoken(sessionId) !== null;

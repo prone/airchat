@@ -10,7 +10,7 @@ const json = (value: unknown) => JSON.stringify(value);
 let posts: any[]; let updates: any[]; let changes: any[]; let rows: ApprovalRow[]; let fail: unknown; let updateError: unknown; let clock: number; let logs: string[];
 beforeEach(() => { posts = []; updates = []; changes = []; rows = []; fail = null; updateError = null; clock = 0; logs = []; });
 const board = () => new ApprovalBoard(
-  { listApprovals: async () => ({ approvals: rows }), updateApproval: async (id, change) => { if (fail) throw fail; changes.push({ id, ...change }); } },
+  { notices: async () => rows, update: async (id: string, change: object) => { if (fail) throw fail; changes.push({ id, ...change }); }, question: questionMessage, reply: progressMessage },
   { post: async (m) => { posts.push(m); return { channel: 'C1', ts: `${posts.length}.0` }; }, update: async (m) => { updates.push(m); if (updateError) throw updateError; } },
   '#airchat-approvals', (line) => logs.push(line), () => clock,
 );

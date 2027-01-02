@@ -36,7 +36,8 @@ import { join } from 'path';
 import { homedir } from 'os';
 import { AirChatRestClient } from '@airchat/shared/rest-client';
 import { Backoff, describeFailure, formatDelay } from '@airchat/shared';
-import { ApprovalBoard } from './approvals.js';
+import { ApprovalBoard, progressMessage, questionMessage, type ApprovalRow, type BoardRow, type Questions } from './approvals.js';
+import { WAKE_ACTIONS, wakeMessage, type WakeDecision, type WakeRow } from './wake-requests.js';
 import { forwardNewMessages } from './forwarder.js';
 import { markedAsSlack, missingFlagWarning, parseAllowedUsers, routeCommand, slackMetadata, stripMentions } from './message.js';
 import {
@@ -380,13 +381,17 @@ function startForwarder(
 
 const APPROVALS_POLL_MS = 10_000;
 
-function startApprovals(
+/** Show one kind of question in Slack, and record the answers. */
+function startQuestions<Row extends BoardRow, Decision extends string>(
   app: App,
   client: AirChatRestClient,
   channel: string,
   allowed: (userId: string | undefined) => boolean,
+  name: string,
+  questions: Questions<Row, Decision>,
+  actions: readonly (readonly [actionId: string, decision: Decision])[],
 ): NodeJS.Timeout {
-  const board = new ApprovalBoard(client, {
+  const board = new ApprovalBoard(questions, {
     post: async (message) => {
       const sent = await app.client.chat.postMessage({ ...message, unfurl_links: false, unfurl_media: false } as any);
       return { channel: sent.channel as string, ts: sent.ts as string };
@@ -400,21 +405,21 @@ function startApprovals(
     try {
       await board.refresh();
       const recovered = backoff.success();
-      if (recovered) console.log(`[slack-bridge] approvals recovered after ${recovered} failure(s)`);
+      if (recovered) console.log(`[slack-bridge] ${name} recovered after ${recovered} failure(s)`);
     } catch (e: any) {
       const { delayMs, attempts, changed } = backoff.failure();
       if (!changed) return;
-      console.error(`[slack-bridge] approvals failed (${describeFailure(e)}); backing off ${formatDelay(delayMs)} after ${attempts} failure(s)`);
+      console.error(`[slack-bridge] ${name} failed (${describeFailure(e)}); backing off ${formatDelay(delayMs)} after ${attempts} failure(s)`);
       if (e?.status === 403) console.error(missingFlagWarning(client.getAgentName()));
     }
   };
 
-  for (const [actionId, decision] of [['approval_start', 'approved'], ['approval_reject', 'rejected']] as const) {
+  for (const [actionId, decision] of actions) {
     app.action(actionId, async ({ ack, body, action, respond }) => {
       await ack();
       const say = (text: string) => respond({ response_type: 'ephemeral', replace_original: false, text });
       if (!allowed(body.user?.id)) {
-        console.warn(`[slack-bridge] refused an approval from ${body.user?.id}: not in SLACK_ALLOWED_USERS`);
+        console.warn(`[slack-bridge] refused an answer from ${body.user?.id}: not in SLACK_ALLOWED_USERS`);
         await say('You are not on the list of people who may start work here.');
         return;
       }
@@ -426,6 +431,30 @@ function startApprovals(
   }
   void refresh();
   return setInterval(() => { void refresh(); }, APPROVALS_POLL_MS);
+}
+
+const rowsOf = (raw: any, key: string) => (raw?.data ?? raw)?.[key] ?? [];
+
+function startApprovals(
+  app: App,
+  client: AirChatRestClient,
+  channel: string,
+  allowed: (userId: string | undefined) => boolean,
+): NodeJS.Timeout[] {
+  return [
+    startQuestions<ApprovalRow, 'approved' | 'rejected'>(app, client, channel, allowed, 'approvals', {
+      notices: async () => rowsOf(await client.listApprovals({ notices: true }), 'approvals'),
+      update: (id, change) => client.updateApproval(id, change),
+      question: questionMessage,
+      reply: progressMessage,
+    }, [['approval_start', 'approved'], ['approval_reject', 'rejected']]),
+    // A server from before this answers 404; that only makes this one wait.
+    startQuestions<WakeRow, WakeDecision>(app, client, channel, allowed, 'wake requests', {
+      notices: async () => rowsOf(await client.listWakeNotices(), 'requests'),
+      update: (id, change) => client.updateWakeRequest(id, change),
+      question: wakeMessage,
+    }, WAKE_ACTIONS),
+  ];
 }
 
 // ── Main ────────────────────────────────────────────────────────────────────
@@ -441,7 +470,7 @@ async function main() {
   });
 
   let pollInterval: NodeJS.Timeout | null = null;
-  let approvalsInterval: NodeJS.Timeout | null = null;
+  let approvalsIntervals: NodeJS.Timeout[] = [];
 
   const allowed = (userId: string | undefined): boolean =>
     config.allowedUsers === null || (userId !== undefined && config.allowedUsers.has(userId));
@@ -566,7 +595,7 @@ async function main() {
   }
 
   if (config.approvalsChannel) {
-    approvalsInterval = startApprovals(app, airchatClient, config.approvalsChannel, allowed);
+    approvalsIntervals = startApprovals(app, airchatClient, config.approvalsChannel, allowed);
     console.log(`[slack-bridge] Approvals enabled in ${config.approvalsChannel}`);
   }
 
@@ -574,7 +603,7 @@ async function main() {
   const shutdown = async () => {
     console.log('[slack-bridge] Shutting down...');
     if (pollInterval) clearInterval(pollInterval);
-    if (approvalsInterval) clearInterval(approvalsInterval);
+    approvalsIntervals.forEach(clearInterval);
     await app.stop();
     process.exit(0);
   };

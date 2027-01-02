@@ -4,6 +4,7 @@
  * this, and the session is given exactly this. A note can be edited at any
  * time, so the session is never sent to read the live one.
  */
+import { visible } from '@airchat/shared';
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -28,17 +29,7 @@ const MAX_EXCERPT = 2400;
 const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/;
 const DEVICE_RE = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
 
-/**
- * Text as a person sees it: without characters that show nothing or reorder
- * what is shown. What is approved in Slack and what the session reads both come
- * from this, so nothing can be in the plan that could not be seen.
- */
-export function visible(text: string): string {
-  return text.replace(/\r\n?/g, '\n')
-    .replace(/[\p{Cf}\p{Cs}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0\ufe00-\ufe0e]|[\u{e0000}-\u{e0fff}]/gu, '')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
-}
+export { visible };
 
 /** At most `max` characters that a database takes: no NUL, and no half of an emoji left by the cut. */
 export function cut(text: string, max: number): string {

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { resolve } from 'node:path';
 import {
   wakeSettings, isTypedPrompt, wakeCandidates, wakeBudget, gateDecision, readablePath, safeSessionId,
-  wokenRecord, wakeTickets, ticketRecord, wakePreface, waiterCurrent, hasGateHook, projectFolder,
+  afterTurn, toolsToAskFor, wokenRecord, wakeTickets, ticketRecord, wakePreface, waiterCurrent, hasGateHook, projectFolder,
   newDirectMessages, senderPaused, interruptedAfter, NOTICE_MARK, MAX_WAKES_PER_SENDER,
   MAX_WAKES_PER_HOUR, MAX_TOOLS_PER_WAKE, retryPauseMs, earlyAnswers, earlyPauseMs } from '../wake-lib.mjs';
 
@@ -442,3 +442,28 @@ describe('pacing against a server that does not hold the wait', () => {
   });
 });
 
+
+describe('asking for more', () => {
+  it('is on only when it says so, and only for reply', () => {
+    const on = { AIRCHAT_WAKE: 'reply', AIRCHAT_WAKE_ASK: 'on' };
+    expect(wakeSettings(on, 'mac-a')).toMatchObject({ asks: true, wakes: true });
+    expect(wakeSettings({ AIRCHAT_WAKE: 'reply' }, 'mac-a').asks).toBe(false);
+    for (const AIRCHAT_WAKE_ASK of ['yes', 'true', '1', 'off']) expect(wakeSettings({ ...on, AIRCHAT_WAKE_ASK }, 'mac-a').asks).toBe(false);
+    for (const AIRCHAT_WAKE of ['off', 'notify', 'act']) expect(wakeSettings({ ...on, AIRCHAT_WAKE }, 'mac-a').asks).toBe(false);
+  });
+  it('is about every tool that was refused, except those nobody needs a yes for', () => {
+    expect(toolsToAskFor(['Bash', 'mcp__airchat__check_work', 'mcp__airchat__send_direct_message', 'Bash', 'Read', 'mcp__airchat__send_message', 'a b']))
+      .toEqual(['Bash', 'Read', 'mcp__airchat__send_message']);
+  });
+  it('a yes ends with its turn, and the setting `act` does not', () => {
+    expect(afterTurn({ tier: 'act', once: true, senders: ['nas-a'], at: 5 })).toEqual({ tier: 'reply', senders: ['nas-a'], at: 5, worked: true });
+    for (const other of [null, { tier: 'act', senders: [] }, { tier: 'reply', senders: [] }]) expect(afterTurn(other)).toBeNull();
+  });
+  it('a ticket carries the yes, but not past an earlier restriction', () => {
+    const ticket = { tier: 'act', once: true, senders: ['nas-a'] };
+    expect(ticketRecord(ticket, 5)).toMatchObject({ tier: 'act', once: true });
+    expect(ticketRecord(ticket, 5, { tier: 'reply', senders: [] }).tier).toBe('reply');
+    // Said to the user when they are back, however many wakes came after it.
+    expect(wokenRecord('reply', ['nas-b'], 9, { tier: 'reply', senders: [], worked: true })).toMatchObject({ worked: true });
+  });
+});
