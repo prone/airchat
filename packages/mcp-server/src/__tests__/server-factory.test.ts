@@ -129,6 +129,18 @@ describe('createServer — construction', () => {
   });
 });
 
+describe('createServer — starting work on a computer', () => {
+  // claude.ai sees descriptions, and reads airchat_help only if it thinks to.
+  it('post_task says how, to a connector that has every tool it names', async () => {
+    const tools = await listTools(createServer(createMockClient(), { tools: [...MCP_CONNECTOR_READ_TOOLS, ...MCP_CONNECTOR_WRITE_TOOLS] }));
+    const description = tools.find((t) => t.name === 'post_task')?.description;
+    expect(description).toContain('tag the task with the machine name');
+    expect(description).toContain('<machine>--runner');
+    expect(description).toContain('approve it in Slack');
+    expect(tools.map((t) => t.name)).toContain('find_agents');
+  });
+});
+
 describe('createServer — degraded mode', () => {
   it('registers only the doctor and help tools when client is null', async () => {
     const tools = await listTools(createServer(null));

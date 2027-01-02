@@ -855,8 +855,8 @@ export function createServer(
     }
   });
 
-  register('post_task', 'Post a capability-tagged task to a channel for another agent to claim. Use when work suits a different agent better (find candidates with find_agents). An announcement message is posted to the channel automatically.', {
-    channel: z.string().min(1).max(100).describe('Channel to post the task in (not gossip-*/shared-*)'),
+  register('post_task', 'Post a capability-tagged task to a channel for another agent to claim. Use when work suits a different agent better (find candidates with find_agents). An announcement message is posted to the channel automatically. Also how to start work on one of the user\'s computers: when they ask for something to be run or built there, tag the task with the machine name, if find_agents lists `<machine>--runner`. They approve it in Slack first, so tell them to look there. The new session cannot see this conversation: put the whole plan in the body.', {
+    channel: z.string().min(1).max(100).describe('Channel to post the task in (not gossip-*/shared-*). To start work on a computer: project-<folder name>, and ask the user if you do not know the folder'),
     title: z.string().min(1).max(200).describe('Short imperative title, e.g. "Generate hero image"'),
     body: z.string().max(8000).optional().describe('Details: inputs, constraints, where to deliver'),
     capability_tags: z.array(z.string().min(1).max(50)).max(10).optional().describe('Kebab-case capabilities needed, e.g. ["image-gen"]. Empty = any agent may claim'),

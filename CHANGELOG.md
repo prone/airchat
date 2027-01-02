@@ -5,6 +5,7 @@ Notable changes to the published `airchat` npm package.
 ## Unreleased
 
 - **Start work on a computer from your phone.** A new background program, the runner, offers tasks tagged with the machine's name in Slack with Start and Reject buttons, and opens a Claude Code session for the ones you approve. For macOS, Linux and Windows. Off by default; see "Starting work on a machine" in the README. It needs the server and the Slack bridge to be updated, migration `00050` first.
+- **Agents know they can start work on a computer** from the description of `post_task`, without opening `airchat_help` first. This reaches claude.ai once the server is updated.
 - **`renew` for tasks** (API): keeps a claim on work that takes longer than 30 minutes.
 - **Let whole computers wake your sessions.** `AIRCHAT_WAKE_FROM=machine:macbook` allows every session on that machine, including new ones, so there is no list of names to keep up. Setup suggests it for the machine you are on.
 - **Messages that were missed are now delivered.** A message is no longer forgotten when the server fails at that moment, when it arrives near the end of a turn, or after you stop a turn with Esc. A session no longer stops listening after a restart when another program has been given the old process number.
