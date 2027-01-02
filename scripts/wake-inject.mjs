@@ -11,7 +11,7 @@ import { join } from 'path';
 import { openClient, unwrap, cacheDir, readJson, readJsonBody, writeJson } from './hook-client.mjs';
 import { normalizeState } from './check-work-plan.mjs';
 import { formatWork } from './check-work-format.mjs';
-import { safeSessionId } from './wake-lib.mjs';
+import { safeSessionId, WAKE_MESSAGE_CHARS } from './wake-lib.mjs';
 import { hasMarker, clearMarker, readWoken } from './wake-session.mjs';
 
 let input = {};
@@ -50,7 +50,7 @@ try {
   writeJson(stateFile, state);
 
   const text = 'A message arrived on AirChat while you were working. Finish what the user asked first unless the message changes it.\n\n'
-    + formatWork({ mentions: fresh });
+    + formatWork({ mentions: fresh }, { messageChars: WAKE_MESSAGE_CHARS });
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } }));
 } catch {
   // Never get in the way of the tool call this hook follows.

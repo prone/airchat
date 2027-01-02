@@ -157,12 +157,13 @@ export function openClient() {
   }
 
   /**
-   * GET a /api/v2 path as this agent. On 401 another key is tried: first the
+   * Call a /api/v2 path as this agent. On 401 another key is tried: first the
    * one on disk, then a newly registered one. Returns the fetch Response.
    */
-  async function get(pathAndQuery, timeoutMs = 5000) {
+  async function call(pathAndQuery, timeoutMs, body) {
     const send = (key) => fetch(`${webUrl}${pathAndQuery}`, {
-      headers: { 'x-agent-api-key': key },
+      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+      headers: { 'x-agent-api-key': key, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       // The key goes to the configured server and nowhere else: fetch would
       // carry this header along to wherever a redirect pointed.
       redirect: 'error',
@@ -177,7 +178,10 @@ export function openClient() {
     return res;
   }
 
-  return { config, agentName, webUrl, get };
+  const get = (pathAndQuery, timeoutMs = 5000) => call(pathAndQuery, timeoutMs);
+  const post = (path, body, timeoutMs = 5000) => call(path, timeoutMs, body);
+
+  return { config, agentName, webUrl, get, post };
 }
 
 /**
